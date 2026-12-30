@@ -124,6 +124,7 @@ pub(crate) fn build_program(
     out_path: &Path,
     dylib: bool,
     cache: Option<&dyn BuildCache>,
+    keep_program: bool,
 ) -> Result<(), CodegenError> {
     let uses = |prefix: &str| ir_references_symbol(ll_ir, prefix);
     for (prefix, what) in [
@@ -168,12 +169,13 @@ pub(crate) fn build_program(
         link.arg("-shared");
     }
     let rt_names = names_after(&rt_ir, "define ");
+    let mut parts = Vec::new();
     for (file, ir) in [("win_abi", &win_ir), ("rt_abi", &rt_ir)] {
         let (ll_path, out_obj) = (tmp.path().join(format!("{file}.ll")), tmp.path().join(format!("{file}.o")));
         let mut cmd = clang();
         cmd.args(["-c", "-x", "ir"]).arg(&ll_path).arg("-o").arg(&out_obj);
-        let mut part = PhaseRuntimePart { ir: ir.clone(), cmd, ll_path, out_obj, sanitize: false };
-        link.arg(part.build(cache)?);
+        link.arg(&out_obj);
+        parts.push(PhaseRuntimePart { ir: ir.clone(), cmd, ll_path, out_obj, sanitize: false });
     }
 
     let needs_c = names_used(ll_ir).iter().any(|n| n.starts_with("phase_") && !rt_names.contains(n));
@@ -219,14 +221,38 @@ pub(crate) fn build_program(
     }
 
     let program = tmp.path().join("program.ll");
-    let ir = send_to_windows(ll_ir, &answered);
-    fs::write(&program, clang_compat::sanitize_ir_for_clang(&ir, clang_compat::clang_supports_gep_nuw()).as_ref())?;
     link.args(["-x", "ir"]).arg(&program).args(["-x", "none"]);
     if needs_c {
         link.arg("-lwinpthread");
     }
     link.arg("-o").arg(out_path);
-    run(&mut link)
+
+    // A program that is only run and thrown away is kept, so running it again doesn't build it.
+    let part_objs: Vec<PathBuf> = parts.iter().map(|p| p.out_obj.clone()).collect();
+    let covered: Vec<&Path> = part_objs.iter().chain([&program]).map(PathBuf::as_path).collect();
+    let cache_it = keep_program && !needs_c && opts.extra_c_sources.is_empty();
+    let mut kept = None;
+    if let Some(cache) = cache.filter(|_| cache_it) {
+        if let Some(wanted) = program_key(ll_ir, &parts, &link, tmp.path(), out_path, &covered)? {
+            if cache.restore(&wanted, out_path) {
+                return Ok(());
+            }
+            kept = Some((cache, wanted));
+        }
+    }
+
+    let ir = send_to_windows(ll_ir, &answered);
+    fs::write(&program, clang_compat::sanitize_ir_for_clang(&ir, clang_compat::clang_supports_gep_nuw()).as_ref())?;
+    for part in &mut parts {
+        part.build(cache)?;
+    }
+    run(&mut link)?;
+    if let Some((cache, wanted)) = &kept {
+        if build_cache::still_holds(wanted, &link, tmp.path(), out_path, &covered) {
+            cache.store(wanted, out_path);
+        }
+    }
+    Ok(())
 }
 
 fn names_used(ir: &str) -> HashSet<&str> {

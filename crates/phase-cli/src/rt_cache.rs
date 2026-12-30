@@ -276,7 +276,7 @@ fn has_valid_object_header(target: Target, bytes: &[u8]) -> bool {
         }
         Target::WindowsX86_64 | Target::WindowsArm64 => {
             let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
-            matches!(machine, 0x014c | 0x8664 | 0xaa64)
+            matches!(machine, 0x014c | 0x8664 | 0xaa64) || bytes.starts_with(b"MZ") // a whole program
         }
         Target::Wasm32 | Target::WasiP2 => magic4 == *b"\0asm",
         Target::Nvptx64 => {

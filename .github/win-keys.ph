@@ -19,5 +19,5 @@ fn main() {
   let empty = ask("Nothing? ")
   let n = ask("Number? ")
   println("you typed {name} ✓")
-  save_file("typed.txt", "[{name}] {name.len} [{empty}] [{n}]")
+  save_file("typed.txt", format("[{name}] {name.len} [{empty}] [{n}]"))
 }

@@ -330,7 +330,7 @@ fn add_file_identity(key: &mut BuildKey, path: &Path) {
 
 fn find_on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(program))
+        .map(|dir| dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)))
         .find(|p| p.is_file())
 }
 

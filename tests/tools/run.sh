@@ -26,12 +26,15 @@ printf '%s\n' $names | xargs -P "$jobs" -I{} sh -c '"$P" build --opt-level 2 "ap
 go() { # run one command in a fresh copy of the files; prints its output, then its exit code
   rm -rf "$w/at"; cp -r "$w/in" "$w/at"; (cd "$w/at" && timeout 20 bash -o pipefail -c "$1" 2> "$w/err" < /dev/null); echo "exit $?"
 }
+# Git Bash turns words that look like paths into Windows ones, and jq and sha256sum have their own habits there.
+windows=; case $(uname -s) in MINGW* | MSYS*) windows=1; export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' ;; esac
 pass=0 fail=0 skip=0
 while IFS= read -r line; do
   case $line in '#'* | '') continue ;; esac
   tool=${line%% *} rest=${line#* | }; how=${rest%% *} cmd=${rest#* | }
   case " $(echo $names) " in *" $tool "*) ;; *) continue ;; esac
   sys=$tool; [ "$tool" = sha256 ] && { sys=sha256sum; command -v sha256sum > /dev/null || sys='shasum -a 256'; }
+  case $windows$tool in 1jq) sys='jq --binary' ;; 1sha256) sys='sha256sum --text' ;; esac
   need=${sys%% *}; case $how in back) need=$(echo "$cmd" | grep -oE '\b(gzip|tar|unzip|zip|zstd|lz4) -' | head -n 1 | cut -d' ' -f1) ;; yes | no) need= ;; esac
   if [ -n "$need" ] && ! type -P "$need" > /dev/null; then skip=$((skip + 1)); echo "skip $tool, no $need here: $cmd"; continue; fi
   mine=$(go "${cmd//@/$w/bin/$tool}" | od -An -c)

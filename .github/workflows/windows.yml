@@ -49,3 +49,13 @@ jobs:
           export PATH="/usr/bin:/mingw64/bin:$(cygpath -p "$(cat "$RUNNER_TEMP/path.txt")"):$PATH"
           export PHASE_HOME="$PWD"
           P=$(which phasec) JOBS=4 /usr/bin/bash tests/tools/run.sh 2>&1 | tail -150
+      - name: The same answers as Linux
+        if: always()
+        shell: bash
+        run: |
+          export PATH="/usr/bin:/mingw64/bin:$(cygpath -p "$(cat "$RUNNER_TEMP/path.txt")"):$PATH"
+          w=$(/usr/bin/bash .github/win-everyday.sh "$(which phasec)" "$RUNNER_TEMP/got.txt")
+          tr -d '\r' < .github/win-expected.txt > "$RUNNER_TEMP/want.txt"
+          comm -12 "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/got.txt" | wc -l
+          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/got.txt" | tee "$RUNNER_TEMP/diff.txt" || true
+          for n in $(grep '^>' "$RUNNER_TEMP/diff.txt" | cut -d' ' -f2 | head -25); do echo "--- $n"; head -c 400 "$w/$n.said" 2>/dev/null; head -c 300 "$w/$n/err" 2>/dev/null; done

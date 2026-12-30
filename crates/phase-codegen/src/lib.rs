@@ -1474,6 +1474,29 @@ impl PhaseRuntimePart {
     }
 }
 
+/// Everything a whole program depends on, or nothing when that can't be known in full. `covered`
+/// are the inputs that `cmd` finds in `work_dir`; they are made empty here and built later.
+fn program_key<'a>(
+    ll_ir: &'a str,
+    parts: &[PhaseRuntimePart],
+    cmd: &Command,
+    work_dir: &Path,
+    out_path: &Path,
+    covered: &[&Path],
+) -> Result<Option<BuildKey<'a>>, CodegenError> {
+    for input in covered {
+        fs::write(input, "")?; // clang only has to see that its inputs are there
+    }
+    let mut wanted = BuildKey::new(BuildOutput::Program);
+    wanted.borrow("ir", ll_ir.as_bytes());
+    for part in parts {
+        wanted.add_text("runtime_ir", &part.ir);
+        wanted.add_flags(&part.cmd, work_dir);
+    }
+    let known = build_cache::add_clang_command(&mut wanted, cmd, work_dir, out_path, covered);
+    Ok(known.map(|()| wanted))
+}
+
 fn compile_dylib_runtime_object(
     src: &Path,
     out_obj: &Path,
@@ -1579,7 +1602,7 @@ fn make_native_artifact(
         return compile_to_wasm(ll_ir, opts.target, out_path, opts.opt_level, opts.sanitize);
     }
     if windows::makes_program(opts, out_path) {
-        return windows::build_program(ll_ir, opts, out_path, is_dylib, cache);
+        return windows::build_program(ll_ir, opts, out_path, is_dylib, cache, keep_program);
     }
     if opts.emit_obj || opts.target != Target::host() {
         return compile_to_object_with_standalone_trap(
@@ -2147,16 +2170,7 @@ fn make_native_artifact(
     });
     let mut key = None;
     if let Some(cache) = program_cache {
-        for input in &covered {
-            fs::write(input, "")?; // clang only has to see that its inputs are there
-        }
-        let mut wanted = BuildKey::new(BuildOutput::Program);
-        wanted.borrow("ir", ll_ir.as_bytes());
-        for part in &runtime_parts {
-            wanted.add_text("runtime_ir", &part.ir);
-            wanted.add_flags(&part.cmd, tmp.path());
-        }
-        if build_cache::add_clang_command(&mut wanted, &cmd, tmp.path(), out_path, &covered).is_some() {
+        if let Some(wanted) = program_key(ll_ir, &runtime_parts, &cmd, tmp.path(), out_path, &covered)? {
             if cache.restore(&wanted, out_path) {
                 return Ok(());
             }
