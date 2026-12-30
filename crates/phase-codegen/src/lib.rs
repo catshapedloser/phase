@@ -2,6 +2,7 @@ mod build_cache;
 mod clang_compat;
 mod emit;
 mod seen;
+mod small_code;
 mod types;
 
 use std::fs;
@@ -175,6 +176,10 @@ pub fn emit_llvm_ir_with_exports(
 ) -> Result<String, CodegenError> {
     let flat_prog = phase_hir::inline_mod::check_and_flatten(prog).flattened;
     let prog = flat_prog.as_ref().unwrap_or(prog);
+    let vec_len_prog = rewrite_vec_len_field(prog, hir);
+    let prog = vec_len_prog.as_ref().unwrap_or(prog);
+    let as_ptr_prog = rewrite_as_ptr_calls(prog, hir);
+    let prog = as_ptr_prog.as_ref().unwrap_or(prog);
     let emit_plugin_desc = dylib && program_has_plugin_entry(prog);
     let ir = if opt_level >= 2 && enable_egraph {
         let cost_model = HardwareCostModel::m5_pro();
@@ -237,6 +242,7 @@ pub fn emit_llvm_ir_with_exports(
         )
     }?;
     seen::all_calls_seen(&ir, &hir.calls)?;
+    let ir = apply_extern_link_names(ir, prog);
     Ok(ir)
 }
 
@@ -622,6 +628,12 @@ const PURE_PHASE_RT_SYMBOLS: &[&str] = &[
     "phase_hw_page_bytes",
     "phase_write_bytes",
     "phase_read_bytes",
+    "phase_print_f64",
+    "phase_file_size_bytes",
+    "phase_file_read_u8_at",
+    "phase_append_bytes_len",
+    "phase_write_ppm",
+    "phase_par_default_chunks",
 ];
 
 fn ir_uses_only_pure_phase_rt(ll_ir: &str) -> bool {
@@ -1058,6 +1070,9 @@ pub const EXACT_C_MATH: [&str; 7] = [
     "-fno-builtin-powf",
 ];
 
+/// The level behind `phasec build --small`: the smallest file, for programs people download.
+pub const OPT_SMALL: u8 = 4;
+
 pub fn compile_to_object(
     ll_ir: &str,
     target: Target,
@@ -1092,6 +1107,7 @@ pub fn compile_to_object_with_standalone_trap(
     } else {
         ir_san
     };
+    let final_ir = if opt_level == OPT_SMALL { small_code::ask_for_small_code(&final_ir) } else { final_ir };
     let final_ir = clang_compat::sanitize_ir_for_clang(&final_ir, clang_compat::clang_supports_gep_nuw());
     fs::write(&ll_path, final_ir.as_ref())?;
 
@@ -1109,7 +1125,7 @@ pub fn compile_to_object_with_standalone_trap(
         cmd.arg(format!("-O{san_opt}")).arg("-g").arg("-fsanitize=address,undefined");
     } else {
         let opt = opt_level.min(3);
-        cmd.arg(format!("-O{opt}"));
+        cmd.arg(if opt_level == OPT_SMALL { "-Oz".to_string() } else { format!("-O{opt}") });
         if matches!(target, Target::NativeArm64 | Target::LinuxArm64) && opt >= 2 && cfg!(target_arch = "aarch64") {
             cmd.arg("-mcpu=native");
         } else if matches!(target, Target::LinuxX86_64 | Target::X86_64) && opt >= 2 && cfg!(target_arch = "x86_64") {
@@ -1570,6 +1586,7 @@ fn compile_native_artifact(
     let uses_hotreload =
         ir_references_symbol(ll_ir, "@phase_hotreload_") || has_plugin_descriptor;
     let uses_gfx_metal = ir_references_symbol(ll_ir, "@phase_gfx_metal_");
+    let uses_gpu_cuda = ir_references_symbol(ll_ir, "@phase_gpu_cuda_");
     let needs_metal_fw =
         uses_metal || uses_bitnet_gpu || uses_sb_gpu || uses_qtt_gpu || uses_gfx_metal;
     let needs_accelerate_fw = uses_qtt_cpu;
@@ -1642,6 +1659,11 @@ fn compile_native_artifact(
     };
     let gfx_metal_ph = if !is_host_plugin && uses_gfx_metal {
         Some(locate_runtime_sibling(rt_c_opt.as_deref().unwrap(), "phase_gfx_metal.ph")?)
+    } else {
+        None
+    };
+    let gpu_cuda_ph = if !is_host_plugin && uses_gpu_cuda {
+        Some(locate_runtime_sibling(rt_c_opt.as_deref().unwrap(), "phase_gpu_cuda.ph")?)
     } else {
         None
     };
@@ -1732,6 +1754,11 @@ fn compile_native_artifact(
             let built = plan_phase_runtime_part(gm_ph.as_path(), &obj_path, true, false, opts)?.build(cache)?;
             dylib_rt_objs.push(built);
         }
+        if let Some(ref gc_ph) = gpu_cuda_ph {
+            let obj_path = tmp.path().join("rt_gpu_cuda_ph.o");
+            let built = plan_phase_runtime_part(gc_ph.as_path(), &obj_path, true, false, opts)?.build(cache)?;
+            dylib_rt_objs.push(built);
+        }
         if let Some(ref sb_ph) = sb_metal_ph {
             let obj_path = tmp.path().join("rt_sb_metal_ph.o");
             let built = plan_phase_runtime_part(sb_ph.as_path(), &obj_path, true, false, opts)?.build(cache)?;
@@ -1794,6 +1821,22 @@ fn compile_native_artifact(
             let obj_path = tmp.path().join("rt_gfx_metal_ph.o");
             Some(plan_phase_runtime_part(
                 gm_ph.as_path(),
+                &obj_path,
+                false,
+                false,
+                opts,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let exe_gpu_cuda_obj = if !is_dylib {
+        if let Some(ref gc_ph) = gpu_cuda_ph {
+            let obj_path = tmp.path().join("rt_gpu_cuda_ph.o");
+            Some(plan_phase_runtime_part(
+                gc_ph.as_path(),
                 &obj_path,
                 false,
                 false,
@@ -1956,6 +1999,9 @@ fn compile_native_artifact(
         if let Some(ref gm_obj) = exe_gfx_metal_obj {
             cmd.arg(&gm_obj.out_obj);
         }
+        if let Some(ref gc_obj) = exe_gpu_cuda_obj {
+            cmd.arg(&gc_obj.out_obj);
+        }
     }
 
     if let Some(ref pool_obj) = exe_pool_obj {
@@ -2011,6 +2057,23 @@ fn compile_native_artifact(
             cmd.args(PQTT_OBJC_MSG_SEND_ALIASES);
         }
     }
+    if !is_host_plugin && uses_gpu_cuda && cfg!(target_os = "linux") {
+        let cuda_candidates = [
+            "/usr/lib64-nvidia/libcuda.so.1",
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+            "/usr/lib64/libcuda.so.1",
+            "/usr/lib/libcuda.so.1",
+        ];
+        if let Some(found) = cuda_candidates.iter().find(|p| Path::new(p).exists()) {
+            cmd.arg(found);
+            if let Some(parent) = Path::new(found).parent() {
+                cmd.arg(format!("-Wl,-rpath,{}", parent.display()));
+            }
+        } else {
+            cmd.arg("-lcuda");
+        }
+    }
     if !is_host_plugin && needs_sme2_rt && cfg!(target_os = "macos") {
         if let Some(rt_lib) = clang_resource_libclang_rt() {
             cmd.arg(rt_lib);
@@ -2019,7 +2082,7 @@ fn compile_native_artifact(
     cmd.arg("-o").arg(out_path);
 
     let mut runtime_parts: Vec<PhaseRuntimePart> =
-        [exe_rt_abi_obj, exe_pool_obj, exe_gfx_metal_obj, exe_sb_metal_obj, exe_qtt_metal_obj]
+        [exe_rt_abi_obj, exe_pool_obj, exe_gfx_metal_obj, exe_gpu_cuda_obj, exe_sb_metal_obj, exe_qtt_metal_obj]
             .into_iter()
             .flatten()
             .collect();
@@ -2999,4 +3062,365 @@ pub fn main() -> i32 {
             "unexpected trap stderr: {t_err}"
         );
     }
+}
+
+fn is_vec_len_target(hir: &TypedHir, target_id: phase_ast::NodeId) -> bool {
+    let Some(mut ty) = hir.node_types.get(&target_id) else {
+        return false;
+    };
+    loop {
+        match ty {
+            phase_hir::HirType::Ref { inner, .. } | phase_hir::HirType::MutRef { inner, .. } => {
+                ty = inner.as_ref();
+            }
+            phase_hir::HirType::Struct { name, .. } | phase_hir::HirType::Named(name) => {
+                return matches!(name.as_str(), "VecI64" | "VecF64");
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn rewrite_vec_len_in_tail(ts: &mut phase_ast::TailStmt, hir: &TypedHir, changed: &mut bool) {
+    use phase_ast::TailStmt;
+    match ts {
+        TailStmt::Expr(e) => rewrite_vec_len_in_expr(e, hir, changed),
+        TailStmt::Let { init, .. } => rewrite_vec_len_in_expr(init, hir, changed),
+        TailStmt::Assign { lhs, rhs, .. } => {
+            rewrite_vec_len_in_expr(lhs, hir, changed);
+            rewrite_vec_len_in_expr(rhs, hir, changed);
+        }
+        TailStmt::Return { value: Some(v), .. } | TailStmt::Break { value: Some(v), .. } => {
+            rewrite_vec_len_in_expr(v, hir, changed);
+        }
+        TailStmt::Invariant { cond, .. } | TailStmt::Assert { cond, .. } => {
+            rewrite_vec_len_in_expr(cond, hir, changed);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_vec_len_in_expr(expr: &mut phase_ast::Expr, hir: &TypedHir, changed: &mut bool) {
+    use phase_ast::{ElseBranch, ExprKind};
+    match &mut expr.kind {
+        ExprKind::FieldAccess { target, field } => {
+            rewrite_vec_len_in_expr(target, hir, changed);
+            if field == "len" && is_vec_len_target(hir, target.id) {
+                *field = "n".to_string();
+                *changed = true;
+            }
+        }
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
+            rewrite_vec_len_in_expr(inner, hir, changed);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            rewrite_vec_len_in_expr(lhs, hir, changed);
+            rewrite_vec_len_in_expr(rhs, hir, changed);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            rewrite_vec_len_in_expr(callee, hir, changed);
+            for a in args {
+                rewrite_vec_len_in_expr(&mut a.value, hir, changed);
+            }
+        }
+        ExprKind::Index { target, indices } => {
+            rewrite_vec_len_in_expr(target, hir, changed);
+            for idx in indices {
+                rewrite_vec_len_in_expr(idx, hir, changed);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            rewrite_vec_len_in_expr(start, hir, changed);
+            rewrite_vec_len_in_expr(end, hir, changed);
+        }
+        ExprKind::Tuple(es) | ExprKind::Array(es) => {
+            for e in es {
+                rewrite_vec_len_in_expr(e, hir, changed);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Region { body: b, .. } => {
+            rewrite_vec_len_in_block(b, hir, changed);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            rewrite_vec_len_in_expr(cond, hir, changed);
+            rewrite_vec_len_in_block(then_block, hir, changed);
+            if let Some(eb) = else_branch {
+                match eb {
+                    ElseBranch::Block(b) => rewrite_vec_len_in_block(b, hir, changed),
+                    ElseBranch::If(e) => rewrite_vec_len_in_expr(e, hir, changed),
+                }
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_vec_len_in_expr(scrutinee, hir, changed);
+            for arm in arms {
+                rewrite_vec_len_in_expr(&mut arm.body, hir, changed);
+            }
+        }
+        ExprKind::Closure { body, .. } => rewrite_vec_len_in_expr(body, hir, changed),
+        _ => {}
+    }
+}
+
+fn rewrite_vec_len_in_block(block: &mut phase_ast::Block, hir: &TypedHir, changed: &mut bool) {
+    use phase_ast::Stmt;
+    for st in &mut block.stmts {
+        match st {
+            Stmt::Tail(ts) => rewrite_vec_len_in_tail(ts, hir, changed),
+            Stmt::For { iter, body, .. } | Stmt::ParFor { iter, body, .. } => {
+                rewrite_vec_len_in_expr(iter, hir, changed);
+                rewrite_vec_len_in_block(body, hir, changed);
+            }
+            Stmt::While { cond, body, .. } => {
+                rewrite_vec_len_in_expr(cond, hir, changed);
+                rewrite_vec_len_in_block(body, hir, changed);
+            }
+            Stmt::Unsafe { body, .. } | Stmt::ParBlock { body, .. } => {
+                rewrite_vec_len_in_block(body, hir, changed);
+            }
+        }
+    }
+    if let Some(tail) = &mut block.tail {
+        rewrite_vec_len_in_tail(tail, hir, changed);
+    }
+}
+
+fn rewrite_vec_len_field(prog: &Program, hir: &TypedHir) -> Option<Program> {
+    let mut cloned = prog.clone();
+    let mut changed = false;
+    for item in &mut cloned.items {
+        match &mut item.body {
+            phase_ast::ItemBody::Fn(f) => rewrite_vec_len_in_block(&mut f.body, hir, &mut changed),
+            _ => {}
+        }
+    }
+    changed.then_some(cloned)
+}
+
+fn hir_elem_type_name(ty: &phase_hir::HirType) -> Option<&str> {
+    match ty {
+        phase_hir::HirType::Int(8) => Some("i8"),
+        phase_hir::HirType::Int(16) => Some("i16"),
+        phase_hir::HirType::Int(32) => Some("i32"),
+        phase_hir::HirType::Int(64) => Some("i64"),
+        phase_hir::HirType::UInt(8) => Some("u8"),
+        phase_hir::HirType::UInt(16) => Some("u16"),
+        phase_hir::HirType::UInt(32) => Some("u32"),
+        phase_hir::HirType::UInt(64) => Some("u64"),
+        phase_hir::HirType::Float(32) => Some("f32"),
+        phase_hir::HirType::Float(64) => Some("f64"),
+        phase_hir::HirType::Bool => Some("bool"),
+        phase_hir::HirType::Struct { name, .. } | phase_hir::HirType::Named(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn as_ptr_elem_type(hir: &TypedHir, target_id: phase_ast::NodeId) -> Option<phase_hir::HirType> {
+    let mut ty = hir.node_types.get(&target_id)?;
+    loop {
+        match ty {
+            phase_hir::HirType::Ref { inner, .. } | phase_hir::HirType::MutRef { inner, .. } => {
+                ty = inner.as_ref();
+            }
+            phase_hir::HirType::Array { elem, .. }
+            | phase_hir::HirType::Slice { elem, .. }
+            | phase_hir::HirType::RefSlice { elem, .. }
+            | phase_hir::HirType::Tensor { elem, .. } => return Some((**elem).clone()),
+            phase_hir::HirType::Str => return Some(phase_hir::HirType::UInt(8)),
+            _ => return None,
+        }
+    }
+}
+
+fn rewrite_as_ptr_in_tail(ts: &mut phase_ast::TailStmt, hir: &TypedHir, changed: &mut bool) {
+    use phase_ast::TailStmt;
+    match ts {
+        TailStmt::Expr(e) => rewrite_as_ptr_in_expr(e, hir, changed),
+        TailStmt::Let { init, .. } => rewrite_as_ptr_in_expr(init, hir, changed),
+        TailStmt::Assign { lhs, rhs, .. } => {
+            rewrite_as_ptr_in_expr(lhs, hir, changed);
+            rewrite_as_ptr_in_expr(rhs, hir, changed);
+        }
+        TailStmt::Return { value: Some(v), .. } | TailStmt::Break { value: Some(v), .. } => {
+            rewrite_as_ptr_in_expr(v, hir, changed);
+        }
+        TailStmt::Invariant { cond, .. } | TailStmt::Assert { cond, .. } => {
+            rewrite_as_ptr_in_expr(cond, hir, changed);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_as_ptr_in_expr(expr: &mut phase_ast::Expr, hir: &TypedHir, changed: &mut bool) {
+    use phase_ast::{ElseBranch, Expr, ExprKind, Literal, UnaryOp};
+    if let ExprKind::Call { callee, args, .. } = &mut expr.kind {
+        if args.is_empty() {
+            if let ExprKind::FieldAccess { target, field } = &mut callee.kind {
+                if field == "as_ptr" {
+                    rewrite_as_ptr_in_expr(target, hir, changed);
+                    if let Some(elem_ty) = as_ptr_elem_type(hir, target.id) {
+                        if let Some(ename) = hir_elem_type_name(&elem_ty) {
+                            let sp = expr.span;
+                            let ptr_ct = phase_ast::CastType::Ptr {
+                                is_mut: false,
+                                inner: Box::new(phase_ast::CastType::Path(phase_ast::Path {
+                                    segments: vec![ename.to_string()],
+                                    span: sp,
+                                })),
+                            };
+                            let zero = Expr {
+                                id: phase_ast::NodeId(0),
+                                span: sp,
+                                kind: ExprKind::Literal(Literal::Int {
+                                    value: 0,
+                                    suffix: Some("usize".to_string()),
+                                    raw: "0usize".to_string(),
+                                }),
+                            };
+                            let idx = Expr {
+                                id: phase_ast::NodeId(0),
+                                span: sp,
+                                kind: ExprKind::Index {
+                                    target: target.clone(),
+                                    indices: vec![zero],
+                                },
+                            };
+                            let ref_e = Expr {
+                                id: phase_ast::NodeId(0),
+                                span: sp,
+                                kind: ExprKind::Unary {
+                                    op: UnaryOp::Ref,
+                                    expr: Box::new(idx),
+                                },
+                            };
+                            expr.kind = ExprKind::Cast {
+                                expr: Box::new(ref_e),
+                                ty: ptr_ct,
+                            };
+                            *changed = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match &mut expr.kind {
+        ExprKind::FieldAccess { target, .. }
+        | ExprKind::Unary { expr: target, .. }
+        | ExprKind::Cast { expr: target, .. } => rewrite_as_ptr_in_expr(target, hir, changed),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            rewrite_as_ptr_in_expr(lhs, hir, changed);
+            rewrite_as_ptr_in_expr(rhs, hir, changed);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            rewrite_as_ptr_in_expr(callee, hir, changed);
+            for a in args {
+                rewrite_as_ptr_in_expr(&mut a.value, hir, changed);
+            }
+        }
+        ExprKind::Index { target, indices } => {
+            rewrite_as_ptr_in_expr(target, hir, changed);
+            for i in indices {
+                rewrite_as_ptr_in_expr(i, hir, changed);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            rewrite_as_ptr_in_expr(start, hir, changed);
+            rewrite_as_ptr_in_expr(end, hir, changed);
+        }
+        ExprKind::Tuple(es) | ExprKind::Array(es) => {
+            for e in es {
+                rewrite_as_ptr_in_expr(e, hir, changed);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Region { body: b, .. } => {
+            rewrite_as_ptr_in_block(b, hir, changed);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            rewrite_as_ptr_in_expr(cond, hir, changed);
+            rewrite_as_ptr_in_block(then_block, hir, changed);
+            if let Some(eb) = else_branch {
+                match eb {
+                    ElseBranch::Block(b) => rewrite_as_ptr_in_block(b, hir, changed),
+                    ElseBranch::If(e) => rewrite_as_ptr_in_expr(e, hir, changed),
+                }
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_as_ptr_in_expr(scrutinee, hir, changed);
+            for arm in arms {
+                rewrite_as_ptr_in_expr(&mut arm.body, hir, changed);
+            }
+        }
+        ExprKind::Closure { body, .. } => rewrite_as_ptr_in_expr(body, hir, changed),
+        _ => {}
+    }
+}
+
+fn rewrite_as_ptr_in_block(block: &mut phase_ast::Block, hir: &TypedHir, changed: &mut bool) {
+    use phase_ast::Stmt;
+    for st in &mut block.stmts {
+        match st {
+            Stmt::Tail(ts) => rewrite_as_ptr_in_tail(ts, hir, changed),
+            Stmt::For { iter, body, .. } | Stmt::ParFor { iter, body, .. } => {
+                rewrite_as_ptr_in_expr(iter, hir, changed);
+                rewrite_as_ptr_in_block(body, hir, changed);
+            }
+            Stmt::While { cond, body, .. } => {
+                rewrite_as_ptr_in_expr(cond, hir, changed);
+                rewrite_as_ptr_in_block(body, hir, changed);
+            }
+            Stmt::Unsafe { body, .. } | Stmt::ParBlock { body, .. } => {
+                rewrite_as_ptr_in_block(body, hir, changed);
+            }
+        }
+    }
+    if let Some(tail) = &mut block.tail {
+        rewrite_as_ptr_in_tail(tail, hir, changed);
+    }
+}
+
+fn rewrite_as_ptr_calls(prog: &Program, hir: &TypedHir) -> Option<Program> {
+    let mut cloned = prog.clone();
+    let mut changed = false;
+    for item in &mut cloned.items {
+        if let phase_ast::ItemBody::Fn(f) = &mut item.body {
+            rewrite_as_ptr_in_block(&mut f.body, hir, &mut changed);
+        }
+    }
+    changed.then_some(cloned)
+}
+
+fn apply_extern_link_names(mut ir: String, prog: &Program) -> String {
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for item in &prog.items {
+        if let phase_ast::ItemBody::Extern(ext) = &item.body {
+            let item_link = item.attrs.iter().find_map(|a| {
+                if a.name == "link_name" {
+                    a.args.first().and_then(|arg| match &arg.value.kind {
+                        phase_ast::ExprKind::Literal(phase_ast::Literal::Str(s)) if !s.is_empty() => {
+                            Some(s.clone())
+                        }
+                        _ => None,
+                    })
+                } else {
+                    None
+                }
+            });
+            for sig in &ext.sigs {
+                if let Some(ref sym) = item_link {
+                    if sym != &sig.name {
+                        renames.push((sig.name.clone(), sym.clone()));
+                    }
+                }
+            }
+        }
+    }
+    for (local, sym) in renames {
+        let from = format!("@{local}(");
+        let to = format!("@{sym}(");
+        ir = ir.replace(&from, &to);
+    }
+    ir
 }

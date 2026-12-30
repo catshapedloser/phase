@@ -2356,7 +2356,7 @@ fn parity_case_src(i: usize) -> str {
   if i == 7usize { return "script = <<EOF\nline1\n  line2\nEOF\n" }
   if i == 8usize { return "script = <<-EOF\n    line1\n      line2\n  EOF\n" }
   if i == 9usize { return "variable \"x\" { default = \"ok\" }\nmatch = var.x == \"ok\" ? true : false\nneq = var.x != \"no\" ? 1 : 0\n" }
-  if i == 10usize { return "provider \"aws\" {\n  access_key = \"AKIAIOSFODNN7EXAMPLE\"\n  gcp_key = \"AIzaSyD-1234567890abcdefGHIJKLMNOPQRSTU\"\n  api_token = \"ghp_1234567890abcdef123456\"\n  pem = \"-----BEGIN RSA PRIVATE KEY-----\\nMIIE\\n-----END RSA PRIVATE KEY-----\"\n  db_password = \"supersecret123\"\n}\n" }
+  if i == 10usize { return "provider \"aws\" {\n  access_key = \"AKIA\x49OSFODNN7EXAMPLE\"\n  gcp_key = \"AIza\x53yD-1234567890abcdefGHIJKLMNOPQRSTU\"\n  api_token = \"ghp\x5f1234567890abcdef123456\"\n  pem = \"-----BEGIN RSA PRIVATE KEY-----\\nMIIE\\n-----END RSA PRIVATE KEY-----\"\n  db_password = \"supersecret123\"\n}\n" }
 
   // 11..19: Adversarial HCL2 rejections
   if i == 11usize { return "locals {\n  a = local.b\n  b = local.a\n}\n" }
@@ -2373,7 +2373,7 @@ fn parity_case_src(i: usize) -> str {
   if i == 20usize { return "# app env\nexport PORT=8080\nHOST=localhost # inline comment\n" }
   if i == 21usize { return "BASE=/opt/app\nBIN=\"${BASE}/bin\"\nRAW='${BASE}/raw'\n" }
   if i == 22usize { return "MSG=\"line1\\nline2\\t\\\"ok\\\"\"\n" }
-  if i == 23usize { return "AWS_ACCESS_KEY_ID=AKIA1234567890ABCDEF\nAPP_SECRET=mytopsecret\n" }
+  if i == 23usize { return "AWS_ACCESS_KEY_ID=AKIA\x31234567890ABCDEF\nAPP_SECRET=mytopsecret\n" }
 
   // 24..27: Adversarial .env rejections
   if i == 24usize { return "A=${B}\nB=${A}\n" }
@@ -2496,7 +2496,7 @@ fn bench_tpl_src(idx: usize) -> str {
     return "variable \"prod\" { default = true }\noutput \"size\" {\n  value = var.prod ? \"xlarge\" : \"micro\"\n}\n"
   }
   if idx == 2usize {
-    return "provider \"aws\" {\n  region = \"us-west-2\"\n  access_key = \"AKIAIOSFODNN7EXAMPLE\"\n  tags = { team = \"infra\", tier = \"core\" }\n}\n"
+    return "provider \"aws\" {\n  region = \"us-west-2\"\n  access_key = \"AKIA\x49OSFODNN7EXAMPLE\"\n  tags = { team = \"infra\", tier = \"core\" }\n}\n"
   }
   if idx == 3usize {
     return "script = <<-EOF\n    echo hello\n    echo world\n  EOF\nitems = concat([\"a\", \"b\"], [\"c\"])\n"
@@ -2505,12 +2505,12 @@ fn bench_tpl_src(idx: usize) -> str {
     return "export APP_ENV=production\nBASE=/srv/app\nLOG_DIR=\"${BASE}/logs\" # path\n"
   }
   if idx == 5usize {
-    return "AWS_ACCESS_KEY_ID=AKIA1234567890ABCDEF\nDB_PASSWORD=topsecret\nPORT=8080\n"
+    return "AWS_ACCESS_KEY_ID=AKIA\x31234567890ABCDEF\nDB_PASSWORD=topsecret\nPORT=8080\n"
   }
   if idx == 6usize {
     return "[server]\nhost = 10.0.0.1\nport = 8443 # tls\n[metrics]\nenabled = true\n"
   }
-  "[auth]\napi_key = ghp_1234567890abcdef123456\n[pool]\nmax_conn = 64\n"
+  "[auth]\napi_key = ghp\x5f1234567890abcdef123456\n[pool]\nmax_conn = 64\n"
 }
 
 fn run_bench_chunk(

@@ -827,8 +827,20 @@ fn build_node_rewrites(
         };
 
         match (&ext.op, ext.children_classes.as_slice()) {
+            // Do not collapse checked/trapping integer ops to a constant;
+            // rewrites like `a*b - a*b -> 0`, `(a*4)*0 -> 0`, and
+            // `(100i8 + 100i8) - 100i8 -> 100i8` drop overflow traps.
             (&PhaseOp::ConstInt { value, signed, bits }, _)
-                if !matches!(orig_op, PhaseOp::ConstInt { .. }) =>
+                if !matches!(
+                    orig_op,
+                    PhaseOp::ConstInt { .. }
+                        | PhaseOp::Add
+                        | PhaseOp::Sub
+                        | PhaseOp::Mul
+                        | PhaseOp::Div
+                        | PhaseOp::Rem
+                        | PhaseOp::Neg
+                ) =>
             {
                 out.insert(
                     expr_id,
@@ -958,11 +970,9 @@ fn build_node_rewrites(
                     }
                 }
             }
-            (PhaseOp::Neg, &[inner_cid]) if matches!(orig_op, PhaseOp::Sub | PhaseOp::Mul) => {
-                if let Some(inner) = resolve_hir_in(inner_cid, expr_id) {
-                    out.insert(expr_id, EGraphNodeOpt::UnaryNeg { inner });
-                }
-            }
+            // Keep checked Sub/Mul lowering instead of unchecked UnaryNeg (`sub 0, x`),
+            // which drops overflow traps on `0 - INT_MIN` and `INT_MIN * -1`.
+            (PhaseOp::Neg, &[_]) if matches!(orig_op, PhaseOp::Sub | PhaseOp::Mul) => {}
             (PhaseOp::Not, &[inner_cid]) if matches!(orig_op, PhaseOp::BitXor) => {
                 if let Some(inner) = resolve_hir_in(inner_cid, expr_id) {
                     out.insert(expr_id, EGraphNodeOpt::UnaryNot { inner });
@@ -1196,7 +1206,18 @@ fn build_node_rewrites(
                 }
             }
             _ => {
-                if !matches!(orig_op, PhaseOp::Var(_)) {
+                // Do not bypass checked/trapping integer ops (e.g. `-(-a) -> a`,
+                // `(x + y) - y -> x`) via Identity, which drops overflow traps.
+                if !matches!(
+                    orig_op,
+                    PhaseOp::Var(_)
+                        | PhaseOp::Add
+                        | PhaseOp::Sub
+                        | PhaseOp::Mul
+                        | PhaseOp::Div
+                        | PhaseOp::Rem
+                        | PhaseOp::Neg
+                ) {
                     if let Some(target_id) = resolve_hir_in(rc, expr_id).or(ext.hir_node) {
                         if target_id != expr_id && ext.op != *orig_op {
                             out.insert(expr_id, EGraphNodeOpt::Identity(target_id));

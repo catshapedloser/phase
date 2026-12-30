@@ -53,7 +53,7 @@ pub fn build_ultra_phase_agent_spec(gbnf_rules: usize) -> UltraPhaseAgentSpec {
             "Write character bytes as `' ' as u8`, `'\\n' as u8`, not ASCII numbers (`32u8`).",
             "Interpolate strings directly with `println(\"sum={total}\")`, or keep the text: `format(\"{a}{b}\")` (no `+`; specs: `:x :X :b :o :d :0Nd :0Nx :.Nf`; never `{:?}`).",
             "`let mut x = 0` for mutated locals, `mut x: T` params, `&mut [T]` slices; `|x| ..` can't change outer variables.",
-            "Lists, typed `List<i64>`: `let mut xs = []`, `xs.push(v)`, `xs[i] += 1`, `xs.len() is_empty() sum() min() max() mean() median() sorted() reversed() first() last() count(v) has(v) map(|x| x * 2) filter(|x| x > 0) any(..) all(..)`; `for (i, x) in xs`. Word map: `let mut m = map()`, `m[k] += 1`, `m.has(k)`, `for (k, v) in m.most_first()`.",
+            "Lists, typed `List<i64>`: `let mut xs = []`, `xs.push(v)`, `xs[i] += 1`, `xs.len() sum() min() max() mean() median() sorted() reversed() first() last() count(v) has(v) remove(i) map(|x| x * 2) filter(|x| x > 0) any(..) all(..)`; `for (i, x) in xs`. Word map: `let mut m = map()`, `m[k] += 1`, `m.has(k)`, `for (k, v) in m.most_first()`. `str` is any text, typed or read, in a struct too: `name: str`.",
             "Allocate dynamic buffers inside `region r { let mut buf = alloc<T>(n) in r }`; never return region refs past `r`.",
             "Write `for i in 0..n { ... }` sequentially; use `par for` only for disjoint `out[i]` writes and `par reduce(+, 0)` for sums.",
             "No import: `ask(\"Q? \")`, `file_exists(p)`, `read_file(p)`, `save_file(p, &text)`, `read_lines(p)`, `save_lines(p, &xs)`; `stop(\"why\")` exits with code 1.",

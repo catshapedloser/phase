@@ -28,6 +28,11 @@ pub struct ResolvedStdSource {
     pub std_deps: Vec<PathBuf>,
 }
 
+/// `#floats(f32)` is for the program that says it. The library behind it means what it says.
+fn end_of_floats(src: &str) -> &'static str {
+    if src.contains("#floats(") { "#floats(any)\n" } else { "" }
+}
+
 fn has_no_prelude_attr(src: &str) -> bool {
     let Ok(toks) = tokenize(0, src) else {
         return false;
@@ -1009,7 +1014,7 @@ pub fn resolve_std_source_with_deps(
     loop {
         // A list of the program's own structs is written for this program, right after it.
         let own = tokenize(0, src).map(|t| own_list_source(&t, &wanted)).unwrap_or_default();
-        let with_own = if own.is_empty() { src.to_string() } else { format!("{src}\n\n{own}") };
+        let with_own = if own.is_empty() { src.to_string() } else { format!("{src}\n\n{}{own}", end_of_floats(src)) };
         let resolved = resolve_with(file_path, &with_own, &wanted)?;
         let more = tokenize(0, &resolved.source).map(|t| library_words_wanted(&t)).unwrap_or_default();
         if more.is_subset(&wanted) {
@@ -1354,6 +1359,7 @@ fn resolve_with(file_path: Option<&Path>, src: &str, wanted: &BTreeSet<String>) 
         out.push('\n');
     }
     out.push_str("\n// --- phase stdlib (auto-resolved) ---\n");
+    out.push_str(end_of_floats(src));
     for (mod_name, idx) in included {
         let m = &cache[&mod_name];
         let (s, e) = m.item_spans[idx];

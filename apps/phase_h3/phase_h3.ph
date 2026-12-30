@@ -507,7 +507,7 @@ fn h3_get_digit(h: u64, r: usize) -> u64 {
 #inline
 fn h3_set_digit(h: u64, r: usize, d: u64) -> u64 {
   let sh: u64 = ((15usize - r) * 3usize) as u64
-  (h & (0u64 - 1u64 - (7u64 << sh))) | ((d & 7u64) << sh)
+  (h & (wrapping_sub(0u64, 1u64) - (7u64 << sh))) | ((d & 7u64) << sh)
 }
 
 #inline
@@ -567,7 +567,7 @@ fn cell_to_parent(h: u64, parent_res: usize) -> u64 {
   if parent_res > res { return 0u64 }
   // Clear res bits 55..52, set parent_res, set unused digits parent_res+1..15 to 7
   let res_mask: u64 = 15u64 << 52u64
-  let mut p: u64 = (h & (0u64 - 1u64 - res_mask)) | ((parent_res as u64) << 52u64)
+  let mut p: u64 = (h & (wrapping_sub(0u64, 1u64) - res_mask)) | ((parent_res as u64) << 52u64)
   let unused_bits: usize = (15usize - parent_res) * 3usize
   if unused_bits > 0usize {
     let low_mask: u64 = (1u64 << (unused_bits as u64)) - 1u64

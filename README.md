@@ -90,7 +90,7 @@ phasec build --opt-level 2 hello.ph -o hello
 
 ## What doesn't yet
 
-- Some unsafe programs still get past the checker. The full list is in [tests/safety/known.txt](tests/safety/known.txt).
+- Some unsafe programs still get past the checker. The ones we know of are in [tests/safety/known.txt](tests/safety/known.txt).
 - The compiler is written in Rust and uses clang for the last step. [One written in Phase](bootstrap) is under way.
 - `?` on errors, a built-in maybe type, async and channels are missing.
 

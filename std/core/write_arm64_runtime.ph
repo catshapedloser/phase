@@ -42,7 +42,7 @@ use std::core::write_arm64::{
   A64_CC,
   A64_CS,
   A64_LS,
-  A64_LT,
+  A64_LT, A64_LE,
   A64_ZR
 };
 
@@ -745,4 +745,114 @@ pub fn a64_rt_emit_mmap_read_slice(
   let end_lbl: usize = pos
   let _pe: usize = a64_emit_u32(buf, ok_end, a64_b((end_lbl - ok_end) as i32))
   a64_emit_u32(buf, end_lbl, a64_add_imm(true, 31u32, 31u32, 32u32, false))
+}
+
+// Copies path onto a temporary 4096-byte stack buffer, rejects len >= 4096 or embedded NUL,
+// NUL-terminates, opens with Darwin O_WRONLY|O_CREAT|O_TRUNC (0x0601, mode 0644=420),
+// writes `data_len_reg` packed bytes from `data_ptr_reg` in a short-write loop, and closes fd.
+// Returns bytes written >= 0, or -1 on invalid path or open/write failure.
+pub fn a64_rt_emit_write_file_bytes(
+  buf: &mut [u8], pos_in: usize,
+  path_ptr_reg: u32, path_len_reg: u32,
+  data_ptr_reg: u32, data_len_reg: u32,
+  stub_open_off: usize, stub_write_off: usize, stub_close_off: usize, user_code_off: usize
+) -> usize {
+  // Stash args into scratch registers before adjusting sp.
+  let mut pos: usize = a64_emit_u32(buf, pos_in, a64_mov_reg(true, 9u32, path_ptr_reg))
+  pos = a64_emit_u32(buf, pos, a64_mov_reg(true, 10u32, path_len_reg))
+  pos = a64_emit_u32(buf, pos, a64_mov_reg(true, 14u32, data_ptr_reg))
+  pos = a64_emit_u32(buf, pos, a64_mov_reg(true, 15u32, data_len_reg))
+  // Validate path_len < 4096 and path_ptr != 0.
+  pos = a64_emit_imm64(buf, pos, 16u32, 4096u64)
+  pos = a64_emit_u32(buf, pos, a64_cmp_reg(true, 10u32, 16u32))
+  let too_long: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_b_cond(A64_CS, 0i32))
+  let null_ptr: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_cbz(true, 9u32, 0i32))
+  // Allocate 4128B (32B header + 4096B path buffer), 16-byte aligned.
+  pos = a64_emit_imm64(buf, pos, 16u32, 4128u64)
+  pos = a64_emit_u32(buf, pos, 0xCB3063FFu32) // sub sp, sp, x16
+  pos = a64_emit_u32(buf, pos, a64_str_x_uoff(14u32, 31u32, 0u32)) // [sp+0] = data_ptr
+  pos = a64_emit_u32(buf, pos, a64_str_x_uoff(15u32, 31u32, 8u32)) // [sp+8] = data_len
+  // Copy path to sp+32, rejecting embedded NUL.
+  pos = a64_emit_u32(buf, pos, a64_add_imm(true, 11u32, 31u32, 32u32, false)) // x11 = sp+32
+  pos = a64_emit_imm64(buf, pos, 12u32, 0u64) // i = 0
+  let copy_loop: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_cmp_reg(true, 12u32, 10u32))
+  let copy_done: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_b_cond(A64_CS, 0i32))
+  pos = a64_emit_u32(buf, pos, a64_ldrb_uoff(13u32, 9u32, 0u32))
+  let has_nul: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_cbz(true, 13u32, 0i32))
+  pos = a64_emit_u32(buf, pos, a64_strb_uoff(13u32, 11u32, 0u32))
+  pos = a64_emit_u32(buf, pos, a64_add_imm(true, 9u32, 9u32, 1u32, false))
+  pos = a64_emit_u32(buf, pos, a64_add_imm(true, 11u32, 11u32, 1u32, false))
+  pos = a64_emit_u32(buf, pos, a64_add_imm(true, 12u32, 12u32, 1u32, false))
+  pos = a64_emit_u32(buf, pos, a64_b((copy_loop as i32) - (pos as i32)))
+  let done_lbl: usize = pos
+  let _pd: usize = a64_emit_u32(buf, copy_done, a64_b_cond(A64_CS, (done_lbl - copy_done) as i32))
+  pos = a64_emit_imm64(buf, pos, 13u32, 0u64)
+  pos = a64_emit_u32(buf, pos, a64_strb_uoff(13u32, 11u32, 0u32))
+  // open(sp+32, O_WRONLY|O_CREAT|O_TRUNC=0x0601, 0644=420)
+  pos = a64_emit_u32(buf, pos, a64_add_imm(true, 4u32, 31u32, 32u32, false))
+  pos = a64_emit_imm64(buf, pos, 5u32, 0x0601u64)
+  pos = a64_emit_imm64(buf, pos, 6u32, 420u64)
+  pos = a64_rt_emit_open_darwin(buf, pos, 4u32, 5u32, 6u32, stub_open_off, user_code_off)
+  pos = a64_emit_u32(buf, pos, a64_cmp_imm(true, 0u32, 0u32))
+  let open_bad: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_b_cond(A64_LT, 0i32))
+  pos = a64_emit_u32(buf, pos, a64_str_x_uoff(0u32, 31u32, 16u32)) // [sp+16] = fd
+  pos = a64_emit_imm64(buf, pos, 12u32, 0u64)
+  pos = a64_emit_u32(buf, pos, a64_str_x_uoff(12u32, 31u32, 24u32)) // [sp+24] = done
+  // Short-write loop
+  let wr_loop: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(12u32, 31u32, 8u32)) // data_len
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(13u32, 31u32, 24u32)) // done
+  pos = a64_emit_u32(buf, pos, a64_cmp_reg(true, 13u32, 12u32))
+  let wr_done: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_b_cond(A64_CS, 0i32))
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(0u32, 31u32, 16u32)) // fd
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(14u32, 31u32, 0u32)) // data_ptr
+  pos = a64_emit_u32(buf, pos, a64_add_reg(true, 1u32, 14u32, 13u32)) // data_ptr + done
+  pos = a64_emit_u32(buf, pos, a64_sub_reg(true, 2u32, 12u32, 13u32)) // data_len - done
+  pos = emit_bl_stub(buf, pos, stub_write_off, user_code_off)
+  pos = a64_emit_u32(buf, pos, a64_cmp_imm(true, 0u32, 0u32))
+  let wr_bad: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_b_cond(A64_LE, 0i32))
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(13u32, 31u32, 24u32))
+  pos = a64_emit_u32(buf, pos, a64_add_reg(true, 13u32, 13u32, 0u32))
+  pos = a64_emit_u32(buf, pos, a64_str_x_uoff(13u32, 31u32, 24u32))
+  pos = a64_emit_u32(buf, pos, a64_b((wr_loop as i32) - (pos as i32)))
+  // Success: close(fd) and return data_len
+  let close_ok: usize = pos
+  let _pwd: usize = a64_emit_u32(buf, wr_done, a64_b_cond(A64_CS, (close_ok - wr_done) as i32))
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(0u32, 31u32, 16u32))
+  pos = emit_bl_stub(buf, pos, stub_close_off, user_code_off)
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(0u32, 31u32, 8u32))
+  let ok_end: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_b(0i32))
+  // Write error: close(fd) and return -1
+  let close_err: usize = pos
+  let _pwb: usize = a64_emit_u32(buf, wr_bad, a64_b_cond(A64_LE, (close_err - wr_bad) as i32))
+  pos = a64_emit_u32(buf, pos, a64_ldr_x_uoff(0u32, 31u32, 16u32))
+  pos = emit_bl_stub(buf, pos, stub_close_off, user_code_off)
+  // Embedded NUL or open error (sp still allocated!)
+  let sp_err: usize = pos
+  let _pn: usize = a64_emit_u32(buf, has_nul, a64_cbz(true, 13u32, (sp_err - has_nul) as i32))
+  let _po: usize = a64_emit_u32(buf, open_bad, a64_b_cond(A64_LT, (sp_err - open_bad) as i32))
+  pos = a64_emit_imm64(buf, pos, 0u32, 0xFFFFFFFFFFFFFFFFu64)
+  let ok_sp: usize = pos
+  let _pe: usize = a64_emit_u32(buf, ok_end, a64_b((ok_sp - ok_end) as i32))
+  pos = a64_emit_imm64(buf, pos, 16u32, 4128u64)
+  pos = a64_emit_u32(buf, pos, 0x8B3063FFu32) // add sp, sp, x16
+  let done_all: usize = pos
+  pos = a64_emit_u32(buf, pos, a64_b(0i32))
+  // Pre-alloc error (sp NOT adjusted)
+  let pre_err: usize = pos
+  let _pt: usize = a64_emit_u32(buf, too_long, a64_b_cond(A64_CS, (pre_err - too_long) as i32))
+  let _pp: usize = a64_emit_u32(buf, null_ptr, a64_cbz(true, 9u32, (pre_err - null_ptr) as i32))
+  pos = a64_emit_imm64(buf, pos, 0u32, 0xFFFFFFFFFFFFFFFFu64)
+  let end_lbl: usize = pos
+  let _pda: usize = a64_emit_u32(buf, done_all, a64_b((end_lbl - done_all) as i32))
+  end_lbl
 }

@@ -129,7 +129,7 @@ fn crc32c_update(crc0: u32, buf: &[u8], off: usize, len: usize) -> u32 {
   while i < end {
     c = c ^ (buf[i] as u32)
     for _b in 0usize..8usize {
-      let mask: u32 = 0u32 - (c & 1u32)
+      let mask: u32 = wrapping_sub(0u32, c & 1u32)
       c = (c >> 1u32) ^ (0x82F63B78u32 & mask)
     }
     i = i + 1usize
@@ -148,7 +148,7 @@ fn crc32_ieee_slice(buf: &[u8], len: usize) -> u32
   for i in 0usize..len {
     c = c ^ (buf[i] as u32)
     for _b in 0usize..8usize {
-      let mask: u32 = 0u32 - (c & 1u32)
+      let mask: u32 = wrapping_sub(0u32, c & 1u32)
       c = (c >> 1u32) ^ (0xEDB88320u32 & mask)
     }
   }

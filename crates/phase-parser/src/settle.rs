@@ -11,23 +11,27 @@
 //!   let mut xs = []             then  xs.push(Seat(1, 2))  a list of your own things (own_lists.rs)
 //!   List<Seat>, List<i64>       the type of such a list, for an input or a field
 //!   xs.map(|s| s.price)         gives numbers, numbers with a point, texts or things, whichever fits
+//!   struct Pet { name: str }    then  Pet(part[0], 4)  a field that owns its text (own_texts.rs)
 //!   []  and  {}  where a list or map type is expected  a new one: a field, an input, what a function gives back
 //!
 //! What a name holds is read from declared types and what functions say they return. When that
 //! isn't enough the line stays as written, and the checker says what it always said.
 
 use crate::own_lists::{Things, held_by, list_of, row_of};
+use crate::own_texts::{Owned, case_name, fixed_shapes};
 use phase_ast::*;
 use phase_lexer::Span;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Default)]
-enum Holds {
+pub(crate) enum Holds {
     Int,
     Float,
     Bool,
     /// Text written in the program.
     Quoted,
+    /// A `str` input that somewhere gets text the program made, for as long as the call takes.
+    Lent,
     /// Text the program made.
     Text,
     Bytes,
@@ -41,29 +45,51 @@ enum Holds {
 const LIST_WORDS: [&str; 11] =
     ["filter", "map", "sorted_by", "any", "all", "count", "first", "last", "reversed", "pop", "push"];
 
-const LISTS_AND_MAPS: [&str; 5] = ["StrList", "VecI64", "VecF64", "StrMapI64", "StrMapF64"];
+const LISTS_AND_MAPS: [&str; 6] = ["StrList", "VecI64", "VecF64", "StrMapI64", "StrMapF64", "StrMapStr"];
+
+/// The library's word for a text of its own.
+pub(crate) const OWN: &str = "__phase_std_own";
 
 /// A `let`, by where it is and what it names.
-type LetKey = (u32, String);
+pub(crate) type LetKey = (u32, String);
 
 #[derive(Default)]
-struct Settler {
-    things: Things,
+pub(crate) struct Settler {
+    pub(crate) things: Things,
     returns: HashMap<String, Holds>,
     /// The name and kind of each input of a function, or field of a struct.
-    takes: HashMap<String, Vec<(String, Holds)>>,
+    pub(crate) takes: HashMap<String, Vec<(String, Holds)>>,
     /// What the function being read gives back.
-    gives: Holds,
-    fields: HashMap<(String, String), Holds>,
+    pub(crate) gives: Holds,
+    /// Its name.
+    pub(crate) function: String,
+    pub(crate) fields: HashMap<(String, String), Holds>,
     /// Lists this pass started, by the name it gave them.
     made: HashMap<String, Holds>,
     scopes: Vec<HashMap<String, (Holds, Option<LetKey>)>>,
     /// What the program puts into each `let` later on.
     put_in: HashMap<LetKey, Vec<Holds>>,
-    assigned: HashMap<LetKey, Vec<Holds>>,
+    pub(crate) assigned: HashMap<LetKey, Vec<Holds>>,
     /// The list or map a function asks for when it gets this `let`.
     asked: HashMap<LetKey, Holds>,
-    changed: bool,
+    /// The places written as `str` that own their text, and what the notes for that need.
+    pub(crate) owned: Owned,
+    pub(crate) fixed: HashSet<String>,
+    /// Texts written at the top of the program.
+    names: HashMap<String, (Holds, Option<LetKey>)>,
+    /// Inputs that borrow, by function and place.
+    borrows: HashSet<(String, usize)>,
+    /// What the last line of a block is, by where it stands.
+    pub(crate) ends: HashMap<(u32, u32), Holds>,
+    /// How often each `let` is read, how many loops it stands in, and how many are around us now.
+    pub(crate) uses: HashMap<LetKey, u32>,
+    pub(crate) uses_now: HashMap<LetKey, u32>,
+    pub(crate) counted: bool,
+    /// Each `let` that was only a `str` as the program was typed.
+    pub(crate) looks: HashSet<LetKey>,
+    pub(crate) born: HashMap<LetKey, u32>,
+    pub(crate) around: u32,
+    pub(crate) changed: bool,
     starts_known: bool,
     wants: BTreeSet<String>,
     fresh: u32,
@@ -79,35 +105,29 @@ pub(crate) fn wants(mut prog: Program) -> BTreeSet<String> {
 }
 
 fn run(prog: &mut Program) -> BTreeSet<String> {
-    let mut s = Settler { things: Things::of(prog), ..Settler::default() };
-    s.name_lists(prog);
-    s.learn(prog);
-    // What one list holds can hang on another, so go round until nothing changes. Only then is it
-    // clear which library word `xs[i] = v` stands for, and one last round writes those.
-    for round in 0..8 {
-        s.starts_known = round == 7 || (round > 0 && !s.changed);
-        s.changed = false;
-        for item in &mut prog.items {
-            if let ItemBody::Fn(f) = &mut item.body {
-                s.scopes = vec![HashMap::new()];
-                for p in &f.sig.params {
-                    s.bind(&p.name, holds_type(&p.ty), None);
-                }
-                s.gives = f.sig.ret_type.as_ref().map_or(Holds::Unknown, holds_type);
-                s.block(&mut f.body);
-                if let Some(TailStmt::Expr(e)) = f.body.tail.as_deref_mut() {
-                    s.start_as(e, &s.gives.clone());
-                }
-            }
+    let fixed = fixed_shapes(prog);
+    let mut owned = Owned::default();
+    // A field that owns its text can make another one do so, so go round until none is new.
+    loop {
+        let mut trial = prog.clone();
+        owned.apply(&mut trial);
+        let mut s = Settler {
+            things: Things::of(&trial),
+            fixed: fixed.clone(),
+            owned: owned.clone(),
+            ..Settler::default()
+        };
+        s.whole(&mut trial);
+        if s.owned == owned {
+            *prog = trial;
+            s.wants.extend(owned.words());
+            return s.wants;
         }
-        if s.starts_known {
-            break;
-        }
+        owned = s.owned;
     }
-    s.wants
 }
 
-fn holds_type(ty: &TypeExpr) -> Holds {
+pub(crate) fn holds_type(ty: &TypeExpr) -> Holds {
     match &ty.base {
         BaseType::Named { path, .. } => match path.segments.last().map(String::as_str) {
             Some("i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize") => Holds::Int,
@@ -128,7 +148,7 @@ fn holds_type(ty: &TypeExpr) -> Holds {
     }
 }
 
-fn is_byte(ty: &TypeExpr) -> bool {
+pub(crate) fn is_byte(ty: &TypeExpr) -> bool {
     matches!(&ty.base, BaseType::Named { path, .. } if path.segments.len() == 1 && path.segments[0] == "u8")
 }
 
@@ -166,12 +186,12 @@ pub(crate) fn var(span: Span, name: &str) -> Expr {
     node(span, ExprKind::Path(Path { span, segments: vec![name.to_string()] }))
 }
 
-fn call(span: Span, callee: Expr, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(span: Span, callee: Expr, args: Vec<Expr>) -> Expr {
     let args = args.into_iter().map(|value| Arg { id: NodeId(0), span: value.span, name: None, value }).collect();
     node(span, ExprKind::Call { callee: Box::new(callee), args, in_region: None })
 }
 
-fn method(span: Span, target: Expr, name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn method(span: Span, target: Expr, name: &str, args: Vec<Expr>) -> Expr {
     call(span, node(span, ExprKind::FieldAccess { target: Box::new(target), field: name.to_string() }), args)
 }
 
@@ -181,14 +201,62 @@ pub(crate) fn let_stmt(span: Span, is_mut: bool, name: &str, init: Expr) -> Stmt
     Stmt::Tail(TailStmt::Let { id: NodeId(0), span, attrs: vec![], is_mut, pattern, ty: None, init })
 }
 
-fn own_text(e: &mut Expr) {
-    let span = e.span;
-    let text = std::mem::replace(e, node(span, ExprKind::Unit));
-    let shape = node(span, ExprKind::Literal(Literal::Str("{}".to_string())));
-    *e = call(span, var(span, "format"), vec![shape, text]);
-}
 
 impl Settler {
+    /// Text of its own, with what `e` says.
+    pub(crate) fn own_text(&mut self, e: &mut Expr) {
+        let span = e.span;
+        let text = std::mem::replace(e, node(span, ExprKind::Unit));
+        // A program may have a `format` that does something else.
+        *e = if self.takes.contains_key("format") {
+            self.has(OWN);
+            call(span, var(span, OWN), vec![text])
+        } else {
+            let shape = node(span, ExprKind::Literal(Literal::Str("{}".to_string())));
+            call(span, var(span, "format"), vec![shape, text])
+        };
+    }
+
+    fn whole(&mut self, prog: &mut Program) {
+        self.name_lists(prog);
+        self.learn(prog);
+        // What one list holds can hang on another, so go round until nothing changes. Only then is it
+        // clear which library word `xs[i] = v` stands for, and one last round writes those.
+        for round in 0..8 {
+            self.starts_known = round == 7 || (round > 0 && !self.changed);
+            self.changed = false;
+            self.uses = std::mem::take(&mut self.uses_now);
+            self.counted = round > 0;
+            for item in &mut prog.items {
+                if let ItemBody::Fn(f) = &mut item.body {
+                    self.function(f);
+                }
+            }
+            if self.starts_known {
+                break;
+            }
+        }
+    }
+
+    fn function(&mut self, f: &mut FnDecl) {
+        self.scopes = vec![self.names.clone(), HashMap::new()];
+        self.ends.clear();
+        self.function.clone_from(&f.sig.name);
+        for p in &f.sig.params {
+            let holds = match holds_type(&p.ty) {
+                Holds::Quoted if self.owned.is_lent(&f.sig.name, &p.name) => Holds::Lent,
+                other => other,
+            };
+            self.bind(&p.name, holds, None);
+        }
+        self.gives = f.sig.ret_type.as_ref().map_or(Holds::Unknown, holds_type);
+        self.block(&mut f.body);
+        if let Some(TailStmt::Expr(e)) = f.body.tail.as_deref_mut() {
+            self.start_as(e, &self.gives.clone());
+            self.give_back(e);
+        }
+    }
+
     /// `List<Seat>` is the list that holds seats, `List<i64>` the library's list of numbers.
     fn name_lists(&mut self, prog: &mut Program) {
         if self.things.has("List") {
@@ -209,9 +277,24 @@ impl Settler {
     fn name_list(&mut self, ty: &mut TypeExpr) {
         match &mut ty.base {
             BaseType::Ref { inner, .. } => {
+                let list = match inner.as_ref() {
+                    RefInner::Slice { elem, .. } => self.list_for(elem),
+                    RefInner::Type(_) => None,
+                };
+                if let Some(list) = list {
+                    let path = Path { span: ty.span, segments: vec![list] };
+                    let base = BaseType::Named { path, type_args: vec![] };
+                    let whole = TypeExpr { id: ty.id, span: ty.span, mode: None, base, region: None };
+                    **inner = RefInner::Type(Box::new(whole));
+                }
                 if let RefInner::Type(t) = inner.as_mut() {
                     self.name_list(t);
                 }
+            }
+            BaseType::Array { elem, .. } if let Some(list) = self.list_for(elem) => {
+                self.wants.insert(format!("{list}__new"));
+                let path = Path { span: ty.span, segments: vec![list] };
+                ty.base = BaseType::Named { path, type_args: vec![] };
             }
             BaseType::Named { path, type_args } if type_args.len() == 1 && path.segments == ["List"] => {
                 let list = match holds_type(&type_args[0]) {
@@ -232,7 +315,7 @@ impl Settler {
     }
 
     /// The struct a list of the program's own things holds.
-    fn thing_in(&self, holds: &Holds) -> Option<String> {
+    pub(crate) fn thing_in(&self, holds: &Holds) -> Option<String> {
         let Holds::Struct(list) = holds else { return None };
         held_by(list).filter(|thing| self.things.rows(thing).is_some()).map(str::to_string)
     }
@@ -256,6 +339,11 @@ impl Settler {
                     self.returns.insert(f.sig.name.clone(), ret);
                     let takes = f.sig.params.iter().map(|p| (p.name.clone(), holds_type(&p.ty))).collect();
                     self.takes.insert(f.sig.name.clone(), takes);
+                    for (i, p) in f.sig.params.iter().enumerate() {
+                        if matches!(p.ty.base, BaseType::Ref { .. }) {
+                            self.borrows.insert((f.sig.name.clone(), i));
+                        }
+                    }
                 }
                 ItemBody::Struct(d) => {
                     self.returns.insert(d.name.clone(), Holds::Struct(d.name.clone()));
@@ -264,6 +352,19 @@ impl Settler {
                     for f in &d.fields {
                         self.fields.insert((d.name.clone(), f.name.clone()), holds_type(&f.ty));
                     }
+                }
+                ItemBody::Enum(d) => {
+                    for v in &d.variants {
+                        let takes = v.payload.iter().enumerate().map(|(i, t)| (i.to_string(), holds_type(t))).collect();
+                        let case = case_name(&d.name, &v.name);
+                        self.takes.insert(case.clone(), takes);
+                        for (i, t) in v.payload.iter().enumerate() {
+                            self.fields.insert((case.clone(), i.to_string()), holds_type(t));
+                        }
+                    }
+                }
+                ItemBody::Const { name, ty, .. } if holds_type(ty) == Holds::Quoted => {
+                    self.names.insert(name.clone(), (Holds::Quoted, None));
                 }
                 _ => {}
             }
@@ -276,7 +377,7 @@ impl Settler {
         }
     }
 
-    fn look(&self, name: &str) -> Option<&(Holds, Option<LetKey>)> {
+    pub(crate) fn look(&self, name: &str) -> Option<&(Holds, Option<LetKey>)> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
@@ -298,7 +399,7 @@ impl Settler {
         words.iter().fold(true, |all, w| self.has(&format!("{kind}__{w}")) && all)
     }
 
-    fn holds(&self, e: &Expr) -> Holds {
+    pub(crate) fn holds(&self, e: &Expr) -> Holds {
         match &e.kind {
             ExprKind::Literal(l) => match l {
                 Literal::Int { .. } => Holds::Int,
@@ -345,7 +446,7 @@ impl Settler {
                     Holds::Many(one) => *one,
                     Holds::Struct(s) if s == "StrList" => Holds::Text,
                     Holds::Struct(s) => self.returned(&format!("{s}__index")),
-                    Holds::Text | Holds::Quoted | Holds::Bytes => Holds::Int,
+                    Holds::Text | Holds::Quoted | Holds::Lent | Holds::Bytes => Holds::Int,
                     _ => Holds::Unknown,
                 }
             }
@@ -378,7 +479,7 @@ impl Settler {
     fn answer(&self, thing: &Holds, word: &str) -> Holds {
         let family = match thing {
             Holds::Struct(s) => s.as_str(),
-            Holds::Quoted | Holds::Text | Holds::Bytes => "Bytes",
+            Holds::Quoted | Holds::Lent | Holds::Text | Holds::Bytes => "Bytes",
             Holds::Many(one) => match one.as_ref() {
                 Holds::Int => "Ints",
                 Holds::Float => "Floats",
@@ -427,24 +528,37 @@ impl Settler {
         }
         if let Some(t) = &mut b.tail {
             self.tail(t);
+            if let TailStmt::Expr(e) = t.as_mut() {
+                self.copy_out(e);
+                self.note_end(e);
+            }
         }
         self.scopes.pop();
     }
 
+    /// A body that can run many times over.
+    fn again(&mut self, b: &mut Block) {
+        self.around += 1;
+        self.block(b);
+        self.around -= 1;
+    }
+
     fn stmt(&mut self, s: &mut Stmt) {
-        self.float_map_loop(s);
+        self.map_loop(s);
         self.own_list_loop(s);
         match s {
             Stmt::Tail(t) => self.tail(t),
             Stmt::ParBlock { body, .. } | Stmt::Unsafe { body, .. } => self.block(body),
             Stmt::While { cond, body, .. } => {
+                self.around += 1;
                 self.expr(cond);
-                self.block(body);
+                self.around -= 1;
+                self.again(body);
             }
             Stmt::ParFor { var, iter, body, .. } => {
                 self.expr(iter);
                 self.scopes.push(HashMap::from([(var.clone(), (Holds::Int, None))]));
-                self.block(body);
+                self.again(body);
                 self.scopes.pop();
             }
             Stmt::For { var, pair_var, iter, body, .. } => {
@@ -452,6 +566,7 @@ impl Settler {
                 let (place, thing) = match self.holds(iter) {
                     Holds::Struct(s) if s == "StrMapI64" => (Holds::Text, Holds::Int),
                     Holds::Struct(s) if s == "StrMapF64" => (Holds::Text, Holds::Float),
+                    Holds::Struct(s) if s == "StrMapStr" => (Holds::Text, Holds::Text),
                     Holds::Struct(s) if s == "StrList" => (Holds::Int, Holds::Text),
                     Holds::Struct(s) if s == "VecI64" => (Holds::Int, Holds::Int),
                     Holds::Struct(s) if s == "VecF64" => (Holds::Int, Holds::Float),
@@ -471,7 +586,7 @@ impl Settler {
                     }
                 }
                 self.scopes.push(names);
-                self.block(body);
+                self.again(body);
                 self.scopes.pop();
             }
         }
@@ -627,9 +742,9 @@ impl Settler {
         self.scopes.pop();
         let ending = match gives {
             Holds::Float => "floats".to_string(),
-            Holds::Text | Holds::Quoted | Holds::Bytes => {
+            Holds::Text | Holds::Quoted | Holds::Lent | Holds::Bytes => {
                 if gives != Holds::Text || is_plain(body) {
-                    own_text(body);
+                    self.own_text(body);
                 }
                 "texts".to_string()
             }
@@ -642,14 +757,18 @@ impl Settler {
         self.changed = true;
     }
 
-    /// `for (name, x) in m` over a map to numbers with a point, one place at a time.
-    fn float_map_loop(&mut self, s: &mut Stmt) {
+    /// `for (name, x) in m` over a map to numbers with a point or to texts, one place at a time.
+    fn map_loop(&mut self, s: &mut Stmt) {
         if !self.starts_known {
             return;
         }
         let Stmt::For { id, span, attrs, var_id, var: value, var_span, pair_var, iter, body } = s else { return };
         let Some((_, key, key_span)) = pair_var.clone() else { return };
-        if self.holds(iter) != Holds::Struct("StrMapF64".to_string()) || !self.has_all("StrMapF64", &["len", "key", "val"]) {
+        let kind = match self.holds(iter) {
+            Holds::Struct(s) if s == "StrMapF64" || s == "StrMapStr" => s,
+            _ => return,
+        };
+        if !self.has_all(&kind, &["len", "key", "val"]) {
             return;
         }
         self.changed = true;
@@ -706,17 +825,21 @@ impl Settler {
                 let key = (span.start, name.clone());
                 if let Some(ty) = ty {
                     self.name_list(ty);
+                    self.own_note(&key, ty, init);
                 }
+                self.copy_out(init);
                 match ty {
                     Some(ty) => self.start_as(init, &holds_type(ty)),
                     None if *is_mut => self.settle_start(&key, init),
                     None => {
-                        if let Some(list) = self.asked.get(&key).filter(|k| self.thing_in(k).is_some()).cloned() {
+                        let asked = self.asked.get(&key).filter(|k| self.thing_in(k).is_some()).cloned();
+                        if let Some(list) = asked.or_else(|| self.list_of_owned(init)) {
                             self.start_as(init, &list);
                         }
                     }
                 }
                 let holds = ty.as_ref().map_or_else(|| self.holds(init), holds_type);
+                self.note_birth(&key);
                 self.bind(&name, holds, Some(key));
             }
             TailStmt::Assign { span, lhs, op, rhs, .. } => {
@@ -726,12 +849,20 @@ impl Settler {
                     indices.iter_mut().for_each(|i| self.expr(i));
                     let value = self.holds(rhs);
                     self.note(target, value, false);
+                    self.copy_out(rhs);
                     self.with_a_point(target, rhs);
                     if let Some(better) = self.set_at(*span, target, indices, *op, rhs) {
                         self.changed = true;
                         *t = TailStmt::Expr(better);
                     }
                     return;
+                }
+                if let (ExprKind::FieldAccess { target, field }, AssignOp::Assign) = (&lhs.kind, *op) {
+                    if let Holds::Struct(thing) = self.holds(target) {
+                        let want = self.fields.get(&(thing.clone(), field.clone())).cloned().unwrap_or(Holds::Unknown);
+                        self.fit_text(&thing, field, &want, rhs);
+                        self.copy_out(rhs);
+                    }
                 }
                 self.expr(lhs);
                 // `seats[i].name = ..` is by now a place in the row of names.
@@ -745,9 +876,10 @@ impl Settler {
                 if name_of(lhs).is_some() && matches!(lhs.kind, ExprKind::Path(_) | ExprKind::Unary { .. }) && *op == AssignOp::Assign {
                     let value = self.holds(rhs);
                     self.note(lhs, value, true);
-                    if self.holds(lhs) == Holds::Text && self.holds(rhs) == Holds::Quoted {
+                    self.copy_out(rhs);
+                    if self.holds(lhs) == Holds::Text && matches!(self.holds(rhs), Holds::Quoted | Holds::Lent | Holds::Bytes) {
                         self.changed = true;
-                        own_text(rhs);
+                        self.own_text(rhs);
                     }
                     self.start_as(rhs, &self.holds(lhs));
                 }
@@ -755,6 +887,8 @@ impl Settler {
             TailStmt::Return { value: Some(e), .. } => {
                 self.expr(e);
                 self.start_as(e, &self.gives.clone());
+                self.copy_out(e);
+                self.give_back(e);
             }
             TailStmt::Break { value: Some(e), .. } | TailStmt::Expr(e) => {
                 self.expr(e)
@@ -769,7 +903,18 @@ impl Settler {
             PatternKind::Path(path) if path.segments.len() == 1 => {
                 self.bind(&path.segments[0], Holds::Unknown, None);
             }
-            PatternKind::Tuple(ps) | PatternKind::VariantTuple { patterns: ps, .. } => {
+            PatternKind::VariantTuple { path, patterns } => {
+                let case = path.as_joined();
+                for (i, p) in patterns.iter().enumerate() {
+                    match (&p.kind, self.fields.get(&(case.clone(), i.to_string())).cloned()) {
+                        (PatternKind::Path(name), Some(holds)) if name.segments.len() == 1 => {
+                            self.bind(&name.segments[0], holds, None);
+                        }
+                        _ => self.forget(p),
+                    }
+                }
+            }
+            PatternKind::Tuple(ps) => {
                 ps.iter().for_each(|p| self.forget(p));
             }
             _ => {}
@@ -778,9 +923,11 @@ impl Settler {
 
     /// Gives a list, a map or a text the start that fits what goes in later.
     fn settle_start(&mut self, key: &LetKey, init: &mut Expr) {
-        if self.holds(init) == Holds::Quoted {
-            if self.assigned.get(key).is_some_and(|a| a.contains(&Holds::Text)) {
-                own_text(init);
+        if matches!(self.holds(init), Holds::Quoted | Holds::Lent) {
+            let made = |a: &Vec<Holds>| a.iter().any(|h| matches!(h, Holds::Text | Holds::Lent | Holds::Bytes));
+            if self.assigned.get(key).is_some_and(made) {
+                self.note_look(key);
+                self.own_text(init);
                 self.changed = true;
             }
             return;
@@ -789,6 +936,9 @@ impl Settler {
         // `fill(&mut xs)` says what `xs` has to be.
         if let Some(kind) = self.asked.get(key).cloned() {
             return self.start_as(init, &kind);
+        }
+        if let Some(list) = self.list_of_owned(init) {
+            return self.start_as(init, &list);
         }
         let nothing = is_nothing(init);
         let thing = put.iter().find_map(|h| match h {
@@ -807,7 +957,7 @@ impl Settler {
             }
             return;
         }
-        let fits = if put.iter().any(|h| matches!(h, Holds::Text | Holds::Quoted | Holds::Bytes)) {
+        let fits = if put.iter().any(|h| matches!(h, Holds::Text | Holds::Quoted | Holds::Lent | Holds::Bytes)) {
             ("list", "StrList")
         } else if put.contains(&Holds::Float) {
             ("fvec", "VecF64")
@@ -817,7 +967,11 @@ impl Settler {
             return;
         };
         if nothing {
-            let what = if fits.0 == "fvec" { "StrMapF64" } else { "StrMapI64" };
+            let what = match fits.0 {
+                "fvec" => "StrMapF64",
+                "list" => "StrMapStr",
+                _ => "StrMapI64",
+            };
             return self.start_as(init, &Holds::Struct(what.to_string()));
         }
         match &mut init.kind {
@@ -825,6 +979,7 @@ impl Settler {
                 let Some(word) = name_of(callee).map(str::to_string) else { return };
                 let (library, better) = match word.as_str() {
                     "map" if fits.0 == "fvec" => ("StrMapI64", ("fmap", "StrMapF64")),
+                    "map" if fits.0 == "list" => ("StrMapI64", ("tmap", "StrMapStr")),
                     "list" => ("StrList", fits),
                     "vec" => ("VecI64", fits),
                     _ => return,
@@ -834,7 +989,7 @@ impl Settler {
                     self.changed = true;
                 }
             }
-            ExprKind::Array(_) if self.grows(key) => self.start_as(init, &Holds::Struct(fits.1.to_string())),
+            ExprKind::Array(_) if self.grows(key) || (fits.0 == "list" && put.contains(&Holds::Text)) => self.start_as(init, &Holds::Struct(fits.1.to_string())),
             _ => {}
         }
     }
@@ -850,6 +1005,7 @@ impl Settler {
             "VecF64" => "fvec",
             "StrMapI64" => "map",
             "StrMapF64" => "fmap",
+            "StrMapStr" => "tmap",
             _ => return,
         };
         let span = e.span;
@@ -881,28 +1037,88 @@ impl Settler {
         *e = node(span, ExprKind::Block(Block { id: NodeId(0), span, stmts, tail }));
     }
 
-    /// `[]` and `{}` handed to a function or put in a field, and `fill(&mut xs)` on a new `xs`.
+    /// The function `on.word(..)` runs, as far as this pass can tell.
+    fn method_of(&self, on: &Expr, word: &str) -> Option<String> {
+        let family = match self.holds(on) {
+            Holds::Unknown => return None,
+            Holds::Struct(s) => s,
+            Holds::Quoted | Holds::Lent | Holds::Text | Holds::Bytes => "Bytes".to_string(),
+            _ => String::new(),
+        };
+        let own = format!("{family}__{word}");
+        Some(if self.takes.contains_key(&own) { own } else { word.to_string() })
+    }
+
+    /// `[]` and `{}` handed to a function or put in a field, `fill(&mut xs)` on a new `xs`, and
+    /// text the program made where a `str` is asked for.
     fn hand_over(&mut self, word: &str, on: Option<&Expr>, args: &mut [Arg]) {
-        let Some(takes) = self.takes.get(word).cloned() else { return };
-        if let (Some(on), Some((_, want))) = (on, takes.first()) {
-            self.note_kind(on, want);
+        let on_a_list = |on: &Expr| matches!(self.holds(on), Holds::Many(_) | Holds::Unknown) || self.is_list(&self.holds(on));
+        if self.is_remove(word) && on.is_none_or(on_a_list) {
+            return;
         }
+        // `xs.fill()` where `fill` is a function of the program's own says what `xs` has to be. A
+        // word that belongs to the kind `xs` has so far says nothing new.
+        let first = self.takes.get(word).and_then(|t| t.first()).cloned();
+        if let (Some(on), Some((_, want))) = (on, first) {
+            self.note_kind(on, &want);
+        }
+        let known = on.map_or_else(|| Some(word.to_string()), |on| self.method_of(on, word));
+        let word = known.as_deref().unwrap_or(word);
+        let Some(takes) = self.takes.get(word).cloned() else { return };
         let skip = usize::from(on.is_some());
         for (i, a) in args.iter_mut().enumerate() {
-            let want = match &a.name {
-                Some(name) => takes.iter().find(|(n, _)| n == name),
-                None => takes.get(i + skip),
+            let place = match &a.name {
+                Some(name) => takes.iter().position(|(n, _)| n == name),
+                None => Some(i + skip),
             };
-            let Some((_, want)) = want else { continue };
+            let Some((at, (input, want))) = place.and_then(|at| Some((at, takes.get(at)?))) else { continue };
             self.start_as(&mut a.value, want);
-            // `Sale("tea", 4)` where the name is text the program owns.
-            if *want == Holds::Text && self.holds(&a.value) == Holds::Quoted {
-                own_text(&mut a.value);
-                self.changed = true;
+            if known.is_some() {
+                // `Sale("tea", 4)` where the name is text the program owns.
+                self.fit_text(word, input, want, &mut a.value);
+                if !self.borrows.contains(&(word.to_string(), at)) {
+                    self.copy_out(&mut a.value);
+                }
             }
-            if matches!(a.value.kind, ExprKind::Unary { op: UnaryOp::RefMut, .. }) {
+            if let ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, .. } = a.value.kind {
                 self.note_kind(&a.value, want);
             }
+        }
+    }
+
+    /// The library's `remove`, which takes one thing off any list that grows. A program's own
+    /// `remove` stays what it is, whatever it does.
+    fn is_remove(&self, word: &str) -> bool {
+        word == "remove" && self.takes.get(word).is_none_or(|t| matches!(t.first(), Some((from, _)) if from == "__from"))
+    }
+
+    fn is_list(&self, holds: &Holds) -> bool {
+        matches!(holds, Holds::Struct(s) if matches!(s.as_str(), "StrList" | "VecI64" | "VecF64")) || self.thing_in(holds).is_some()
+    }
+
+    /// `remove(&mut xs, 0)` and `xs.remove(0)`, for whatever `xs` is a list of.
+    fn take_off(&mut self, e: &mut Expr) {
+        let ExprKind::Call { callee, args, .. } = &mut e.kind else { return };
+        let (list, at) = match (&callee.kind, args.as_slice()) {
+            (ExprKind::FieldAccess { target, field }, [at]) if self.is_remove(field) => (target.as_ref(), at),
+            (ExprKind::Path(p), [list, at]) if p.segments.len() == 1 && self.is_remove(&p.segments[0]) => (&list.value, at),
+            _ => return,
+        };
+        let list = match &list.kind {
+            ExprKind::Unary { op: UnaryOp::RefMut, expr } => expr.as_ref().clone(),
+            _ => list.clone(),
+        };
+        let at = at.value.clone();
+        if let Holds::Many(one) = self.holds(&list) {
+            // Only a list that grows can lose something.
+            self.note(&list, *one, false);
+            return self.note_growth(&list);
+        }
+        let holds = self.holds(&list);
+        let Holds::Struct(kind) = &holds else { return };
+        if self.is_list(&holds) && self.starts_known && self.has(&format!("{kind}__take_off")) {
+            *e = method(e.span, list, "take_off", vec![at]);
+            self.changed = true;
         }
     }
 
@@ -932,6 +1148,7 @@ impl Settler {
         let needs: &[&str] = match op {
             AssignOp::Assign => &["set"],
             _ if own || kind == "StrList" => return None,
+            _ if kind == "StrMapStr" => return None,
             AssignOp::AddAssign if kind.starts_with("StrMap") => &["add"],
             _ => &["set", "index"],
         };
@@ -973,20 +1190,29 @@ impl Settler {
 
     fn expr(&mut self, e: &mut Expr) {
         self.inside(e);
+        self.blend(e);
         match &e.kind {
             ExprKind::Call { .. } => {
                 self.fit_rule(e);
+                self.take_off(e);
                 self.show_lists(e);
             }
             ExprKind::Binary { .. } => self.own_sign(e),
-            ExprKind::FieldAccess { .. } => self.field_in_place(e),
+            ExprKind::FieldAccess { .. } => {
+                self.field_in_place(e);
+                self.length(e);
+            }
+            ExprKind::Path(p) if p.segments.len() == 1 => self.note_use(&p.segments[0].clone()),
             _ => {}
         }
     }
 
     fn inside(&mut self, e: &mut Expr) {
         match &mut e.kind {
-            ExprKind::Tuple(es) | ExprKind::Array(es) => es.iter_mut().for_each(|x| self.expr(x)),
+            ExprKind::Tuple(es) | ExprKind::Array(es) => es.iter_mut().for_each(|x| {
+                self.expr(x);
+                self.copy_out(x);
+            }),
             ExprKind::Block(b) | ExprKind::Region { body: b, .. } => self.block(b),
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => self.expr(expr),
             ExprKind::Alloc { size, .. } => self.expr(size),
@@ -1000,7 +1226,10 @@ impl Settler {
                 indices.iter_mut().for_each(|x| self.expr(x));
             }
             ExprKind::Call { callee, args, .. } => {
-                self.expr(callee);
+                match &mut callee.kind {
+                    ExprKind::FieldAccess { target, .. } => self.expr(target),
+                    _ => self.expr(callee),
+                }
                 let on = match &callee.kind {
                     ExprKind::FieldAccess { target, .. } => Some(self.holds(target)),
                     _ => args.first().map(|a| self.holds(&a.value)),
@@ -1013,7 +1242,7 @@ impl Settler {
                     }
                 }
                 match &callee.kind {
-                    ExprKind::Path(p) if p.segments.len() == 1 => self.hand_over(&p.segments[0], None, args),
+                    ExprKind::Path(p) => self.hand_over(&p.as_joined(), None, args),
                     ExprKind::FieldAccess { target, field } => self.hand_over(field, Some(target), args),
                     _ => {}
                 }
@@ -1052,6 +1281,15 @@ impl Settler {
                     self.scopes.push(HashMap::new());
                     self.forget(&a.pattern);
                     self.expr(&mut a.body);
+                    self.copy_out(&mut a.body);
+                    self.note_end(&a.body);
+                    // `Say(t) => t`: braces around it say that `t` is handed on.
+                    if matches!(a.body.kind, ExprKind::Path(_)) && self.holds(&a.body) == Holds::Text {
+                        let span = a.body.span;
+                        let body = std::mem::replace(&mut a.body, node(span, ExprKind::Unit));
+                        let tail = Some(Box::new(TailStmt::Expr(body)));
+                        a.body = node(span, ExprKind::Block(Block { id: NodeId(0), span, stmts: vec![], tail }));
+                    }
                     self.scopes.pop();
                 }
             }
@@ -1059,13 +1297,15 @@ impl Settler {
                 self.expr(init);
                 self.expr(iter);
                 self.scopes.push(HashMap::from([(var.clone(), (Holds::Unknown, None))]));
-                self.block(body);
+                self.again(body);
                 self.scopes.pop();
             }
             ExprKind::Closure { params, body, .. } => {
                 let names = params.iter().map(|p| (p.name.clone(), (Holds::Unknown, None))).collect();
                 self.scopes.push(names);
+                self.around += 1;
                 self.expr(body);
+                self.around -= 1;
                 self.scopes.pop();
             }
             _ => {}
@@ -1075,7 +1315,9 @@ impl Settler {
     /// The part after `|s|`, where `s` is one thing from the list.
     fn rule(&mut self, name: &str, body: &mut Expr, one: &Holds) {
         self.scopes.push(HashMap::from([(name.to_string(), (one.clone(), None))]));
+        self.around += 1;
         self.expr(body);
+        self.around -= 1;
         self.scopes.pop();
     }
 

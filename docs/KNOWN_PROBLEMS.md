@@ -6,10 +6,9 @@ Phase is early. This is what we know is broken or missing as of December 30, 202
 
 The aim is that Phase refuses unsafe code, or stops the program before harm is done. It isn't there yet.
 
-- We keep 949 small programs in [tests/safety](../tests/safety) that Phase must refuse, stop or get right. 64 of them still come out differently than they should, listed in [known.txt](../tests/safety/known.txt). In 6 of those, a program that should stop keeps running. In 4, the answer is wrong. Most of the rest are good programs that get refused, or bad ones refused for the wrong reason.
+- We keep 949 small programs in [tests/safety](../tests/safety) that Phase must refuse, stop or get right. 18 of them still come out differently than they should, listed in [known.txt](../tests/safety/known.txt). In 1 of those, a program that should stop keeps running. In 4, the answer is wrong. Most of the rest are good programs that get refused.
 - That list only holds what we thought of. Expect holes outside it.
 - Programs built for the browser (`--target wasm32`) now stop when they read past the end of a list. That check is days old, so don't run untrusted input through them yet.
-- A sum of fixed numbers that gets too big wraps around quietly: `9223372036854775807 + 1` prints a negative number. The same sum on numbers known only when the program runs stops it.
 - `let` doesn't protect the parts of a struct. `let p = P(1)` followed by `p.a = 5` is accepted.
 - `unsafe` blocks and `extern "C"` calls aren't checked at all.
 
@@ -26,10 +25,10 @@ Linux on ARM and Macs with Intel chips are untested. On Windows, Phase works in 
 
 ## The language
 
-- The maybe type (`i64?`), `?`, default inputs, channels, async and crash isolation are missing. Of 56 things we want to borrow from other languages, 44 work. Each is a small program in [tests/best_parts](../tests/best_parts), and its second line says what should happen.
-- A struct can't hold text that was read or made while the program runs, only text written in the code. Keep the texts in a list of their own and put the place in the struct: `words.push(part[0])`, then `Pet(words.len() - 1, 4)`, and later `words[p.name]`.
-- `check` passes a function that gives back `Vec<str>` or `[str]`, or the error points the wrong way. The type of a growing list is `List<i64>`, `List<str>` or `List<Pet>`.
-- `remove(&mut xs, 0)` works on lists of text only. `{name:<10}` doesn't pad: write `use std::text::pad_right;` at the top and `pad_right(name, 10, ' ' as u8)`.
+- The maybe type (`i64?`), `?`, default inputs, channels, async and crash isolation are missing. Of 57 things we want to borrow from other languages, 45 work. Each is a small program in [tests/best_parts](../tests/best_parts), and its second line says what should happen.
+- Text that was read or made while the program runs works in structs, lists and maps. A few places still refuse it: an `enum` that holds such text can be used only once, `Option<str>` and `(str, str)` take text in quotes only, and a closure that reads one field takes the whole struct with it.
+- A struct that has a list inside can't go in a list.
+- `{name:<10}` doesn't pad: write `use std::text::pad_right;` at the top and `pad_right(name, 10, ' ' as u8)`.
 - `for k in &mut xs` doesn't let you change the items. Write `for i in 0..xs.len() { xs[i] += 1 }`.
 - Reserved words (`table`, `region`, `copy`, `contract` and others) give a confusing error when used as names.
 

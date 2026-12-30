@@ -23,6 +23,7 @@ mod hw_intrinsics;
 mod lane_reduce;
 mod libm;
 mod lists;
+mod small_vectors;
 mod text;
 mod wuffs_bce;
 
@@ -3273,7 +3274,10 @@ impl ModuleEmitter {
                     self.fns.insert(qk.name.clone(), meta);
                 }
                 ItemBody::Extern(ext) => {
-                    if ext.abi != "C" {
+                    // "gpu" and "page" name what the graphics chip or the browser brings. Only `#gpu` and
+                    // `#page` functions use them, and those are written out in the browser's own
+                    // languages, so here they are plain declarations.
+                    if !matches!(ext.abi.as_str(), "C" | "gpu" | "page") {
                         return Err(CodegenError::Unsupported(format!(
                             "unsupported extern ABI \"{}\"",
                             ext.abi
@@ -4743,6 +4747,10 @@ impl ModuleEmitter {
         for item in &prog.items {
             if let ItemBody::Fn(f) = &item.body {
                 self.fn_attrs.insert(f.sig.name.clone(), item.attrs.clone());
+                // The browser runs `#page` functions. They are written out for it.
+                if item.attrs.iter().any(|a| a.name == "page") {
+                    continue;
+                }
                 let has_type_params = f
                     .sig
                     .type_params
@@ -9848,6 +9856,14 @@ impl<'a> FnEmitter<'a> {
                         ))
                     }
                 };
+                // The loop counts in 64 bits. In a browser a list keeps its length in 32.
+                let len_reg = if len_reg.starts_with('%') && self.mod_emit.tctx.target.ptr_bits() == 32 {
+                    let wide = self.next_reg("for_wide");
+                    self.emit_line(format!("{wide} = zext i32 {len_reg} to i64"));
+                    wide
+                } else {
+                    len_reg
+                };
                 let mut body_mutated = HashSet::new();
                 WuffsBceState::collect_block_mutated_vars_no_index(body, &mut body_mutated);
                 for mv in &body_mutated {
@@ -11315,10 +11331,13 @@ impl<'a> FnEmitter<'a> {
             } => {
                 let temp_mark = self.current_aff_scope_len();
                 let (lptr, lty, _df, l_align1) = self.emit_place(lhs, span.line)?;
-                let Some(rval) = self.emit_expr(rhs, Some(&lty))? else {
+                // `speed *= 0.5` on a small vector: the right side may be one plain number.
+                let vector_step = *op != AssignOp::Assign && matches!(lty, ValType::Struct(_));
+                let rhs_hint = if vector_step { None } else { Some(&lty) };
+                let Some(rval) = self.emit_expr(rhs, rhs_hint)? else {
                     return Ok(None);
                 };
-                let rval = self.coerce(rval, &lty);
+                let rval = if vector_step { rval } else { self.coerce(rval, &lty) };
                 let lty_ir = self.mod_emit.tctx.ir_mem_ty(&lty);
 
                 let alias_md = self.soa_index_alias_md(lhs);
@@ -11348,15 +11367,14 @@ impl<'a> FnEmitter<'a> {
                         AssignOp::DivAssign => BinOp::Div,
                         AssignOp::Assign => unreachable!(),
                     };
-                    let new_v = self.emit_binop(
-                        bin,
-                        IrVal {
-                            reg: cur_reg,
-                            ty: lty.clone(),
-                        },
-                        rval,
-                        span.line,
-                    )?;
+                    let cur = IrVal {
+                        reg: cur_reg,
+                        ty: lty.clone(),
+                    };
+                    let new_v = match self.emit_small_vector_op(bin, &cur, &rval, span.line)? {
+                        Some(v) => v,
+                        None => self.emit_binop(bin, cur, rval, span.line)?,
+                    };
                     self.emit_line(format!("store {lty_ir} {}, ptr {lptr}{align_md}{alias_md}", new_v.reg));
                 }
                 if !Self::type_may_borrow_temp(&lty) && !self.bb_terminated {
@@ -16568,7 +16586,9 @@ impl<'a> FnEmitter<'a> {
             op,
             BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
         );
-        let op_hint = if is_cmp { None } else { hint };
+        // `way * 2.0`: that the answer is a small vector says nothing about the 2.0.
+        let wants_vector = matches!(hint, Some(ValType::Struct(_)));
+        let op_hint = if is_cmp || wants_vector { None } else { hint };
 
         let (lv, rv) = if Self::is_unsuffixed_literal(lhs) && !Self::is_unsuffixed_literal(rhs) {
             let Some(rv) = self.emit_expr(rhs, None)? else { return Ok(None); };
@@ -16581,7 +16601,7 @@ impl<'a> FnEmitter<'a> {
                 None
             };
             let Some(lv) = self.emit_expr(lhs, lhs_hint)? else { return Ok(None); };
-            let rhs_hint = if Self::is_unsuffixed_literal(rhs) {
+            let rhs_hint = if Self::is_unsuffixed_literal(rhs) && !matches!(lv.ty, ValType::Struct(_)) {
                 Some(&lv.ty)
             } else {
                 None
@@ -16683,6 +16703,9 @@ impl<'a> FnEmitter<'a> {
             }
         }
 
+        if let Some(v) = self.emit_small_vector_op(op, &lv, &rv, line)? {
+            return Ok(Some(v));
+        }
         let common_ty = if lv.ty == rv.ty {
             lv.ty.clone()
         } else if Self::is_unsuffixed_literal(lhs) {

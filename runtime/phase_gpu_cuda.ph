@@ -23,8 +23,9 @@ extern "C" {
   // NVIDIA CUDA Driver API (libcuda.so.1, SysV x86-64 / AAPCS64 ABI)
   fn cuInit(flags: u32) -> i32;
   fn cuDeviceGet(device: *mut i32, ordinal: i32) -> i32;
-  fn cuCtxCreate_v2(pctx: *mut u64, flags: u32, dev: i32) -> i32;
-  fn cuCtxDestroy_v2(ctx: u64) -> i32;
+  fn cuCtxGetCurrent(pctx: *mut u64) -> i32;
+  fn cuCtxSetCurrent(ctx: u64) -> i32;
+  fn cuDevicePrimaryCtxRetain(pctx: *mut u64, dev: i32) -> i32;
   fn cuCtxSynchronize() -> i32;
   fn cuModuleLoadData(module: *mut u64, image: *u8) -> i32;
   fn cuModuleUnload(module: u64) -> i32;
@@ -150,28 +151,36 @@ pub fn phase_gpu_cuda_run_kernel_1d_f32(
     return -12i32
   }
 
-  let init_rc: i32 = cuInit(0u32)
-  if init_rc != 0i32 {
-    pcuda_write_stderr_str("phase gpu error: CUDA driver init failed (no GPU)\n")
-    return -13i32
-  }
+  let mut cur_ctx: [u64; 1] = [0u64; 1]
+  let cur_rc: i32 = cuCtxGetCurrent(&mut cur_ctx[0usize] as *mut u64)
+  if cur_rc != 0i32 || cur_ctx[0usize] == 0u64 {
+    let init_rc: i32 = cuInit(0u32)
+    if init_rc != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: CUDA driver init failed (no GPU)\n")
+      return -13i32
+    }
 
-  let mut dev: [i32; 1] = [0i32; 1]
-  if cuDeviceGet(&mut dev[0usize] as *mut i32, 0i32) != 0i32 {
-    pcuda_write_stderr_str("phase gpu error: no CUDA GPU device available\n")
-    return -13i32
-  }
+    let mut dev: [i32; 1] = [0i32; 1]
+    if cuDeviceGet(&mut dev[0usize] as *mut i32, 0i32) != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: no CUDA GPU device available\n")
+      return -13i32
+    }
 
-  let mut ctx: [u64; 1] = [0u64; 1]
-  if cuCtxCreate_v2(&mut ctx[0usize] as *mut u64, 0u32, dev[0usize]) != 0i32 {
-    pcuda_write_stderr_str("phase gpu error: CUDA context creation failed\n")
-    return -13i32
+    let mut pctx: [u64; 1] = [0u64; 1]
+    if cuDevicePrimaryCtxRetain(&mut pctx[0usize] as *mut u64, dev[0usize]) != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: CUDA primary context retain failed\n")
+      return -13i32
+    }
+
+    if cuCtxSetCurrent(pctx[0usize]) != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: CUDA context bind failed\n")
+      return -13i32
+    }
   }
 
   // Null-terminate PTX source and kernel name safely.
   let ptx_z: *u8 = calloc(src_len + 1usize, 1usize)
   if pcuda_is_null(ptx_z) {
-    let _ = cuCtxDestroy_v2(ctx[0usize])
     pcuda_write_stderr_str("phase gpu error: PTX staging allocation failed\n")
     return -14i32
   }
@@ -184,7 +193,6 @@ pub fn phase_gpu_cuda_run_kernel_1d_f32(
   let mut module: [u64; 1] = [0u64; 1]
   if cuModuleLoadData(&mut module[0usize] as *mut u64, ptx_z) != 0i32 {
     free(ptx_z)
-    let _ = cuCtxDestroy_v2(ctx[0usize])
     pcuda_write_stderr_str("phase gpu error: CUDA PTX JIT compilation failed\n")
     return -13i32
   }
@@ -193,14 +201,12 @@ pub fn phase_gpu_cuda_run_kernel_1d_f32(
   let mut func: [u64; 1] = [0u64; 1]
   if cuModuleGetFunction(&mut func[0usize] as *mut u64, module[0usize], &name_z[0usize] as *u8) != 0i32 {
     let _ = cuModuleUnload(module[0usize])
-    let _ = cuCtxDestroy_v2(ctx[0usize])
     pcuda_write_stderr_str("phase gpu error: CUDA kernel entry point not found\n")
     return -13i32
   }
 
   if elem_count == 0usize {
     let _ = cuModuleUnload(module[0usize])
-    let _ = cuCtxDestroy_v2(ctx[0usize])
     return 0i32
   }
 
@@ -287,6 +293,260 @@ pub fn phase_gpu_cuda_run_kernel_1d_f32(
     fi += 1usize
   }
   let _ = cuModuleUnload(module[0usize])
-  let _ = cuCtxDestroy_v2(ctx[0usize])
   rc
+}
+
+fn pcuda_write_u64_at(base: *u8, idx: usize, val: u64) {
+  let mut v: [u64; 1] = [val; 1]
+  let dst: *u8 = ((base as usize) + idx * 8usize) as *u8
+  let _ = memcpy(dst, ((&v[0usize] as *u64) as usize) as *u8, 8usize)
+}
+
+fn pcuda_ensure_context() -> i32 {
+  if pcuda_gpu_disabled() {
+    pcuda_write_stderr_str("phase gpu error: CUDA GPU disabled by PHASE_NO_GPU\n")
+    return -10i32
+  }
+  let mut cur_ctx: [u64; 1] = [0u64; 1]
+  let cur_rc: i32 = cuCtxGetCurrent(&mut cur_ctx[0usize] as *mut u64)
+  if cur_rc != 0i32 || cur_ctx[0usize] == 0u64 {
+    if cuInit(0u32) != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: CUDA driver init failed (no GPU)\n")
+      return -13i32
+    }
+    let mut dev: [i32; 1] = [0i32; 1]
+    if cuDeviceGet(&mut dev[0usize] as *mut i32, 0i32) != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: no CUDA GPU device available\n")
+      return -13i32
+    }
+    let mut pctx: [u64; 1] = [0u64; 1]
+    if cuDevicePrimaryCtxRetain(&mut pctx[0usize] as *mut u64, dev[0usize]) != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: CUDA primary context retain failed\n")
+      return -13i32
+    }
+    if cuCtxSetCurrent(pctx[0usize]) != 0i32 {
+      pcuda_write_stderr_str("phase gpu error: CUDA context bind failed\n")
+      return -13i32
+    }
+  }
+  0i32
+}
+
+// Persistent shader handle layout: [u64 module, u64 func] (16 bytes)
+pub fn phase_gpu_cuda_shader_load(
+  ptx_src: *u8,
+  src_len: usize,
+  kernel_name: *u8,
+  name_len: usize
+) -> i64 {
+  if pcuda_ensure_context() != 0i32 {
+    return 0i64
+  }
+  if pcuda_is_null(ptx_src) || src_len == 0usize || src_len > PCUDA_MAX_SRC_BYTES {
+    return 0i64
+  }
+  if pcuda_is_null(kernel_name) || name_len == 0usize || name_len > PCUDA_MAX_NAME_BYTES {
+    return 0i64
+  }
+  let ptx_z: *u8 = calloc(src_len + 1usize, 1usize)
+  if pcuda_is_null(ptx_z) {
+    return 0i64
+  }
+  let _ = memcpy(ptx_z, ptx_src, src_len)
+
+  let mut name_z: [u8; 257] = [0u8; 257]
+  let _ = memcpy(&mut name_z[0usize] as *u8, kernel_name, name_len)
+  name_z[name_len] = 0u8
+
+  let mut module: [u64; 1] = [0u64; 1]
+  if cuModuleLoadData(&mut module[0usize] as *mut u64, ptx_z) != 0i32 {
+    free(ptx_z)
+    pcuda_write_stderr_str("phase gpu error: CUDA PTX JIT compilation failed\n")
+    return 0i64
+  }
+  free(ptx_z)
+
+  let mut func: [u64; 1] = [0u64; 1]
+  if cuModuleGetFunction(&mut func[0usize] as *mut u64, module[0usize], &name_z[0usize] as *u8) != 0i32 {
+    let _ = cuModuleUnload(module[0usize])
+    pcuda_write_stderr_str("phase gpu error: CUDA kernel entry point not found\n")
+    return 0i64
+  }
+
+  let rec: *u8 = calloc(2usize, 8usize)
+  if pcuda_is_null(rec) {
+    let _ = cuModuleUnload(module[0usize])
+    return 0i64
+  }
+  pcuda_write_u64_at(rec, 0usize, module[0usize])
+  pcuda_write_u64_at(rec, 1usize, func[0usize])
+  (rec as usize) as i64
+}
+
+pub fn phase_gpu_cuda_shader_free(shader: i64) {
+  if shader <= 0i64 {
+    return
+  }
+  let rec: *u8 = (shader as usize) as *u8
+  let module: u64 = pcuda_read_u64_at(rec, 0usize)
+  if module != 0u64 {
+    let _ = cuModuleUnload(module)
+  }
+  free(rec)
+}
+
+// Persistent GPU f32 buffer handle layout: [u64 dev_ptr, u64 elem_count] (16 bytes)
+pub fn phase_gpu_cuda_buf_alloc_f32(count: usize) -> i64 {
+  if pcuda_ensure_context() != 0i32 {
+    return 0i64
+  }
+  if count == 0usize || count > PCUDA_MAX_ELEMS {
+    return 0i64
+  }
+  let byte_len: usize = count * 4usize
+  let mut dptr: [u64; 1] = [0u64; 1]
+  if cuMemAlloc_v2(&mut dptr[0usize] as *mut u64, byte_len) != 0i32 {
+    pcuda_write_stderr_str("phase gpu error: CUDA persistent buffer allocation failed\n")
+    return 0i64
+  }
+  let rec: *u8 = calloc(2usize, 8usize)
+  if pcuda_is_null(rec) {
+    let _ = cuMemFree_v2(dptr[0usize])
+    return 0i64
+  }
+  pcuda_write_u64_at(rec, 0usize, dptr[0usize])
+  pcuda_write_u64_at(rec, 1usize, count as u64)
+  (rec as usize) as i64
+}
+
+pub fn phase_gpu_cuda_buf_free(buf: i64) {
+  if buf <= 0i64 {
+    return
+  }
+  let rec: *u8 = (buf as usize) as *u8
+  let dptr: u64 = pcuda_read_u64_at(rec, 0usize)
+  if dptr != 0u64 {
+    let _ = cuMemFree_v2(dptr)
+  }
+  free(rec)
+}
+
+pub fn phase_gpu_cuda_buf_write_f32(buf: i64, src: *u8, count: usize) -> i32 {
+  if pcuda_gpu_disabled() {
+    pcuda_write_stderr_str("phase gpu error: CUDA GPU disabled by PHASE_NO_GPU\n")
+    return -10i32
+  }
+  if buf <= 0i64 || pcuda_is_null(src) || count > PCUDA_MAX_ELEMS {
+    return -11i32
+  }
+  let rec: *u8 = (buf as usize) as *u8
+  let dptr: u64 = pcuda_read_u64_at(rec, 0usize)
+  let cap: usize = pcuda_read_u64_at(rec, 1usize) as usize
+  if dptr == 0u64 || count > cap {
+    return -12i32
+  }
+  if count == 0usize {
+    return 0i32
+  }
+  let rc: i32 = cuMemcpyHtoD_v2(dptr, src, count * 4usize)
+  if rc != 0i32 {
+    return -15i32
+  }
+  0i32
+}
+
+pub fn phase_gpu_cuda_buf_read_f32(buf: i64, out: *u8, count: usize) -> i32 {
+  if pcuda_gpu_disabled() {
+    pcuda_write_stderr_str("phase gpu error: CUDA GPU disabled by PHASE_NO_GPU\n")
+    return -10i32
+  }
+  if buf <= 0i64 || pcuda_is_null(out) || count > PCUDA_MAX_ELEMS {
+    return -11i32
+  }
+  let rec: *u8 = (buf as usize) as *u8
+  let dptr: u64 = pcuda_read_u64_at(rec, 0usize)
+  let cap: usize = pcuda_read_u64_at(rec, 1usize) as usize
+  if dptr == 0u64 || count > cap {
+    return -12i32
+  }
+  if count == 0usize {
+    return 0i32
+  }
+  let rc: i32 = cuMemcpyDtoH_v2(out, dptr, count * 4usize)
+  if rc != 0i32 {
+    return -17i32
+  }
+  0i32
+}
+
+pub fn phase_gpu_cuda_dispatch_f32(
+  shader: i64,
+  buf_handles: *u8,
+  num_bufs: usize,
+  elem_count: usize
+) -> i32 {
+  if pcuda_gpu_disabled() {
+    pcuda_write_stderr_str("phase gpu error: CUDA GPU disabled by PHASE_NO_GPU\n")
+    return -10i32
+  }
+  if shader <= 0i64 || pcuda_is_null(buf_handles) || num_bufs == 0usize || num_bufs > PCUDA_MAX_BINDINGS {
+    return -11i32
+  }
+  if elem_count > PCUDA_MAX_ELEMS {
+    return -12i32
+  }
+  if elem_count == 0usize {
+    return 0i32
+  }
+  let srec: *u8 = (shader as usize) as *u8
+  let func: u64 = pcuda_read_u64_at(srec, 1usize)
+  if func == 0u64 {
+    return -11i32
+  }
+  let mut dev_ptrs: [u64; 16] = [0u64; 16]
+  let mut i: usize = 0usize
+  while i < num_bufs {
+    let bh: i64 = pcuda_read_u64_at(buf_handles, i) as i64
+    if bh <= 0i64 {
+      return -14i32
+    }
+    let brec: *u8 = (bh as usize) as *u8
+    let dptr: u64 = pcuda_read_u64_at(brec, 0usize)
+    let cap: usize = pcuda_read_u64_at(brec, 1usize) as usize
+    if dptr == 0u64 || elem_count > cap {
+      return -14i32
+    }
+    dev_ptrs[i] = dptr
+    i += 1usize
+  }
+
+  let mut len_u32: [u32; 1] = [elem_count as u32; 1]
+  let mut kparams: [usize; 17] = [0usize; 17]
+  let dp_base: usize = (&dev_ptrs[0usize] as *u64) as usize
+  let mut pi: usize = 0usize
+  while pi < num_bufs {
+    kparams[pi] = dp_base + pi * 8usize
+    pi += 1usize
+  }
+  kparams[num_bufs] = (&len_u32[0usize] as *u32) as usize
+
+  let grid_x: u32 = ((elem_count + PCUDA_BLOCK_X - 1usize) / PCUDA_BLOCK_X) as u32
+  let lrc: i32 = cuLaunchKernel(
+    func,
+    grid_x, 1u32, 1u32,
+    PCUDA_BLOCK_X as u32, 1u32, 1u32,
+    0u32,
+    0u64,
+    ((&kparams[0usize] as *usize) as usize) as *u8,
+    0usize as *u8
+  )
+  if lrc != 0i32 {
+    pcuda_write_stderr_str("phase gpu error: CUDA persistent kernel launch failed\n")
+    return -16i32
+  }
+  if cuCtxSynchronize() != 0i32 {
+    pcuda_write_stderr_str("phase gpu error: CUDA persistent kernel execution failed\n")
+    return -16i32
+  }
+  0i32
 }

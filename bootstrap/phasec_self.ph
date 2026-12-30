@@ -131,72 +131,39 @@ pub fn span_eq_lit(src: &[u8], start: usize, len: usize, lit: str) -> bool {
 
 // Shared by exact lookup and spelling hints. Every record in a bucket
 // has the same width, including the three-digit builtin ID, space and |.
-pub fn builtin_names(width: usize) -> str {
-  if width == 3 { return "015 abs|016 min|017 max|030 sin|031 cos|032 exp|033 log|116 pow|" }
-  if width == 4 { return "027 sqrt|029 ceil|034 fabs|086 tanh|122 atan|123 emit|130 trim|" }
-  if width == 5 { return "028 floor|035 round|123 print|162 clz32|163 clz64|164 ctz32|165 ctz64|" }
-  if width == 6 { return "037 now_ns|132 eq_lit|138 end_of|168 rotl32|169 rotl64|170 rotr32|171 rotr64|" }
-  if width == 7 { return "123 println|137 skip_ws|173 mulhi64|" }
-  if width == 8 { return "123 eprintln|001 str_byte|125 is_space|126 is_alnum|114 prng_u64|115 prng_f64|134 last_dot|136 bytes_eq|166 popcnt32|167 popcnt64|" }
-  if width == 9 { return "002 print_str|003 print_i64|019 mmap_open|020 mmap_size|036 print_f64|128 next_line|131 parse_int|135 next_word|141 group_sum|143 parse_f64|" }
-  if width == 10 { return "004 read_bytes|127 lower_byte|025 mmap_close|144 next_field|" }
-  if width == 11 { return "018 write_bytes|139 word_counts|140 line_counts|142 parse_float|" }
-  if width == 12 { return "009 stdout_flush|012 stderr_flush|021 mmap_read_u8|117 bytes_to_str|118 wrapping_add|119 wrapping_sub|120 wrapping_mul|" }
-  if width == 13 { return "005 cli_arg_count|006 cli_arg_bytes|110 mmap_read_f32|" }
-  if width == 14 { return "124 read_all_stdin|" }
-  if width == 15 { return "007 stdin_read_byte|013 read_stdin_line|024 mmap_read_slice|050 tensor_rope_f32|112 bitcast_f32_u32|113 bitcast_u32_f32|160 bitcast_f64_u64|161 bitcast_u64_f64|121 file_size_bytes|133 starts_with_lit|" }
-  if width == 16 { return "014 read_stdin_bytes|022 mmap_read_u32_le|023 mmap_read_i64_le|107 tensor_adamw_f32|" }
-  if width == 17 { return "008 stdout_write_byte|026 mmap_live_handles|038 tensor_matmul_f32|042 tensor_argmax_f32|106 tensor_kl_div_f32|" }
-  if width == 18 { return "010 write_stdout_bytes|011 write_stderr_bytes|039 tensor_rmsnorm_f32|041 tensor_softmax_f32|" }
-  if width == 19 { return "040 tensor_silu_mul_f32|054 mmap_matmul_f16_f32|062 mmap_matvec_f16_f32|" }
-  if width == 20 { return "053 mmap_matmul_bf16_f32|059 mmap_read_f16_to_f32|061 mmap_matvec_bf16_f32|065 mmap_matvec_q4_0_f32|066 mmap_matvec_q8_0_f32|068 mmap_matvec_q4_k_f32|069 mmap_matmul_q4_k_f32|071 mmap_matvec_q5_k_f32|072 mmap_matmul_q5_k_f32|074 mmap_matvec_q6_k_f32|075 mmap_matmul_q6_k_f32|" }
-  if width == 21 { return "043 tensor_sme2_available|047 tensor_matmul_f16_f32|051 tensor_flash_attn_f32|060 mmap_read_bf16_to_f32|063 mmap_read_q4_0_to_f32|064 mmap_read_q8_0_to_f32|067 mmap_read_q4_k_to_f32|070 mmap_read_q5_k_to_f32|073 mmap_read_q6_k_to_f32|050 tensor_rope_metal_f32|084 mmap_matmul_metal_f32|088 tensor_gelu_metal_f32|" }
-  if width == 22 { return "044 tensor_metal_available|046 tensor_matmul_bf16_f32|" }
-  if width == 23 { return "045 tensor_matmul_metal_f32|058 tensor_sample_top_p_f32|042 tensor_argmax_metal_f32|043 tensor_metal_batch_wait|" }
-  if width == 24 { return "039 tensor_rmsnorm_metal_f32|041 tensor_softmax_metal_f32|076 tensor_metal_batch_begin|079 tensor_vec_add_metal_f32|103 mmap_matmul_metal_t2_f32|" }
-  if width == 25 { return "048 tensor_fp8_e4m3_quant_f32|040 tensor_silu_mul_metal_f32|104 mmap_matmul_metal_f16_f32|078 tensor_metal_batch_commit|080 tensor_bias_add_metal_f32|" }
-  if width == 26 { return "049 tensor_matmul_fp8_e4m3_f32|053 mmap_matmul_metal_bf16_f32|105 mmap_matmul_metal_q4_k_f32|072 mmap_matmul_metal_q5_k_f32|075 mmap_matmul_metal_q6_k_f32|077 tensor_metal_batch_barrier|087 tensor_layernorm_metal_f32|097 tensor_matmul_metal_t2_f32|100 mmap_matmul_metal_q8_0_f32|101 mmap_matmul_metal_q4_0_f32|111 tensor_bias_gelu_metal_f32|" }
-  if width == 27 { return "055 tensor_fp8_e4m3_dequant_f32|047 tensor_matmul_metal_f16_f32|051 tensor_flash_attn_metal_f32|" }
-  if width == 28 { return "052 tensor_flash_attn_decode_f32|057 tensor_apply_rep_penalty_f32|046 tensor_matmul_metal_bf16_f32|094 tensor_matmul_metal_q4_k_f32|095 tensor_matmul_metal_q5_k_f32|096 tensor_matmul_metal_q6_k_f32|098 tensor_matmul_metal_q8_0_f32|099 tensor_matmul_metal_q4_0_f32|" }
-  if width == 29 { return "091 tensor_rope_batched_metal_f32|" }
-  if width == 30 { return "102 mmap_matmul_metal_fp8_e4m3_f32|" }
-  if width == 31 { return "048 tensor_fp8_e4m3_quant_metal_f32|081 tensor_rmsnorm_offset_metal_f32|082 tensor_kv_cache_write_f32_metal|078 tensor_metal_batch_commit_async|" }
-  if width == 32 { return "056 tensor_flash_attn_decode_fp8_f32|049 tensor_matmul_metal_fp8_e4m3_f32|" }
-  if width == 33 { return "090 tensor_rope_interleaved_metal_f32|" }
-  if width == 34 { return "052 tensor_flash_attn_decode_metal_f32|" }
-  if width == 35 { return "083 tensor_kv_cache_write_fp8_metal_f32|089 tensor_flash_attn_batched_metal_f32|108 tensor_add_rmsnorm_offset_metal_f32|" }
-  if width == 37 { return "109 tensor_add_layernorm_offset_metal_f32|" }
-  if width == 38 { return "056 tensor_flash_attn_decode_fp8_metal_f32|" }
-  if width == 41 { return "093 tensor_rope_interleaved_batched_metal_f32|" }
-  if width == 51 { return "085 tensor_kv_write_and_flash_attn_decode_fp8_metal_f32|" }
-  if width == 52 { return "092 tensor_kv_write_and_flash_attn_prefill_fp8_metal_f32|" }
-  ""
+pub fn all_builtins() -> str {
+  "015 abs|016 min|017 max|030 sin|031 cos|032 exp|033 log|116 pow|027 sqrt|029 ceil|034 fabs|086 tanh|122 atan|123 emit|130 trim|028 floor|035 round|123 print|162 clz32|163 clz64|164 ctz32|165 ctz64|037 now_ns|132 eq_lit|138 end_of|168 rotl32|169 rotl64|170 rotr32|171 rotr64|123 println|137 skip_ws|173 mulhi64|123 eprintln|001 str_byte|125 is_space|126 is_alnum|114 prng_u64|115 prng_f64|134 last_dot|136 bytes_eq|166 popcnt32|167 popcnt64|002 print_str|003 print_i64|019 mmap_open|020 mmap_size|036 print_f64|128 next_line|131 parse_int|135 next_word|141 group_sum|143 parse_f64|004 read_bytes|127 lower_byte|025 mmap_close|144 next_field|018 write_bytes|139 word_counts|140 line_counts|142 parse_float|009 stdout_flush|012 stderr_flush|021 mmap_read_u8|117 bytes_to_str|118 wrapping_add|119 wrapping_sub|120 wrapping_mul|005 cli_arg_count|006 cli_arg_bytes|110 mmap_read_f32|124 read_all_stdin|007 stdin_read_byte|013 read_stdin_line|024 mmap_read_slice|050 tensor_rope_f32|112 bitcast_f32_u32|113 bitcast_u32_f32|160 bitcast_f64_u64|161 bitcast_u64_f64|121 file_size_bytes|133 starts_with_lit|014 read_stdin_bytes|022 mmap_read_u32_le|023 mmap_read_i64_le|107 tensor_adamw_f32|008 stdout_write_byte|026 mmap_live_handles|038 tensor_matmul_f32|042 tensor_argmax_f32|106 tensor_kl_div_f32|010 write_stdout_bytes|011 write_stderr_bytes|039 tensor_rmsnorm_f32|041 tensor_softmax_f32|040 tensor_silu_mul_f32|054 mmap_matmul_f16_f32|062 mmap_matvec_f16_f32|053 mmap_matmul_bf16_f32|059 mmap_read_f16_to_f32|061 mmap_matvec_bf16_f32|065 mmap_matvec_q4_0_f32|066 mmap_matvec_q8_0_f32|068 mmap_matvec_q4_k_f32|069 mmap_matmul_q4_k_f32|071 mmap_matvec_q5_k_f32|072 mmap_matmul_q5_k_f32|074 mmap_matvec_q6_k_f32|075 mmap_matmul_q6_k_f32|043 tensor_sme2_available|047 tensor_matmul_f16_f32|051 tensor_flash_attn_f32|060 mmap_read_bf16_to_f32|063 mmap_read_q4_0_to_f32|064 mmap_read_q8_0_to_f32|067 mmap_read_q4_k_to_f32|070 mmap_read_q5_k_to_f32|073 mmap_read_q6_k_to_f32|050 tensor_rope_metal_f32|084 mmap_matmul_metal_f32|088 tensor_gelu_metal_f32|044 tensor_metal_available|046 tensor_matmul_bf16_f32|045 tensor_matmul_metal_f32|058 tensor_sample_top_p_f32|042 tensor_argmax_metal_f32|043 tensor_metal_batch_wait|039 tensor_rmsnorm_metal_f32|041 tensor_softmax_metal_f32|076 tensor_metal_batch_begin|079 tensor_vec_add_metal_f32|103 mmap_matmul_metal_t2_f32|048 tensor_fp8_e4m3_quant_f32|040 tensor_silu_mul_metal_f32|104 mmap_matmul_metal_f16_f32|078 tensor_metal_batch_commit|080 tensor_bias_add_metal_f32|049 tensor_matmul_fp8_e4m3_f32|053 mmap_matmul_metal_bf16_f32|105 mmap_matmul_metal_q4_k_f32|072 mmap_matmul_metal_q5_k_f32|075 mmap_matmul_metal_q6_k_f32|077 tensor_metal_batch_barrier|087 tensor_layernorm_metal_f32|097 tensor_matmul_metal_t2_f32|100 mmap_matmul_metal_q8_0_f32|101 mmap_matmul_metal_q4_0_f32|111 tensor_bias_gelu_metal_f32|055 tensor_fp8_e4m3_dequant_f32|047 tensor_matmul_metal_f16_f32|051 tensor_flash_attn_metal_f32|052 tensor_flash_attn_decode_f32|057 tensor_apply_rep_penalty_f32|046 tensor_matmul_metal_bf16_f32|094 tensor_matmul_metal_q4_k_f32|095 tensor_matmul_metal_q5_k_f32|096 tensor_matmul_metal_q6_k_f32|098 tensor_matmul_metal_q8_0_f32|099 tensor_matmul_metal_q4_0_f32|091 tensor_rope_batched_metal_f32|102 mmap_matmul_metal_fp8_e4m3_f32|048 tensor_fp8_e4m3_quant_metal_f32|081 tensor_rmsnorm_offset_metal_f32|082 tensor_kv_cache_write_f32_metal|078 tensor_metal_batch_commit_async|056 tensor_flash_attn_decode_fp8_f32|049 tensor_matmul_metal_fp8_e4m3_f32|090 tensor_rope_interleaved_metal_f32|052 tensor_flash_attn_decode_metal_f32|083 tensor_kv_cache_write_fp8_metal_f32|089 tensor_flash_attn_batched_metal_f32|108 tensor_add_rmsnorm_offset_metal_f32|109 tensor_add_layernorm_offset_metal_f32|056 tensor_flash_attn_decode_fp8_metal_f32|093 tensor_rope_interleaved_batched_metal_f32|085 tensor_kv_write_and_flash_attn_decode_fp8_metal_f32|092 tensor_kv_write_and_flash_attn_prefill_fp8_metal_f32|"
+}
+
+fn lookup_builtin(src: &[u8], start: usize, len: usize) -> i64 {
+  lookup_any(src, start, len, all_builtins())
 }
 
 pub fn classify_builtin(src: &[u8], start: usize, len: usize) -> i64 {
   if len > 6 && src[start] == 48u8 && span_eq_lit(src,start,6,"0_num_") {
-    return lookup_word(src, start+6, len-6, builtin_names(len-6))
+    return lookup_builtin(src, start+6, len-6)
   }
   if len == 11 && src[start] == 48u8 && span_eq_lit(src,start,len,"0_sb_output") { return 10 }
-  lookup_word(src, start, len, builtin_names(len))
+  lookup_builtin(src, start, len)
 }
-
 fn word_id(names: str, base: usize) -> i64 {
   let hundreds = str_byte(names, base) as i64 - 48
   let tens = str_byte(names, base + 1) as i64 - 48
   hundreds * 100 + tens * 10 + (str_byte(names, base + 2) as i64 - 48)
 }
 
-// One exact, length-bucketed lookup for all reserved words and builtins.
-fn lookup_word(src: &[u8], start: usize, len: usize, names: str) -> i64 {
-  let mut base: usize = 0
-  while base + len + 5 <= names.len {
-    let mut i: usize = 0
-    while i < len && src[start + i] == str_byte(names, base + 4 + i) { i += 1 }
-    if i == len {
-      return word_id(names, base)
+#inline(never)
+fn lookup_any(src: &[u8], s: usize, n: usize, t: str) -> i64 {
+  let mut p: usize = 0
+  while p < t.len {
+    let mut e = p + 4
+    while e < t.len && str_byte(t, e) != 124u8 { e += 1 }
+    if e - p - 4 == n {
+      let mut i: usize = 0
+      while i < n && src[s + i] == str_byte(t, p + 4 + i) { i += 1 }
+      if i == n { return word_id(t, p) }
     }
-    base += len + 5
+    p = e + 1
   }
   0
 }
@@ -255,15 +222,7 @@ pub fn classify_keyword(src: &[u8], start: usize, len: usize) -> i64 {
 // 100 + n records a parser hint without making the name reserved.
 fn token_name(src: &[u8], start: usize, len: usize) -> i64 {
   if len == 1 && src[start] == 95u8 { return 120 }
-  let words = if len == 2 { "010 fn|015 if|019 in|026 as|" }
-    else if len == 3 { "011 pub|012 let|013 mut|018 for|032 par|102 var|116 min|117 max|" }
-    else if len == 4 { "016 else|020 true|033 type|034 enum|118 Some|119 None|" }
-    else if len == 5 { "017 while|021 false|023 alloc|028 break|030 const|031 match|103 stdin|104 lines|" }
-    else if len == 6 { "014 return|022 region|025 assert|101 reduce|" }
-    else if len == 7 { "027 ensures|" }
-    else if len == 8 { "024 requires|029 continue|" }
-    else { "" }
-  let tag = lookup_word(src, start, len, words)
+  let tag = lookup_any(src, start, len, "010 fn|015 if|019 in|026 as|011 pub|012 let|013 mut|018 for|032 par|102 var|116 min|117 max|016 else|020 true|033 type|034 enum|118 Some|119 None|017 while|021 false|023 alloc|028 break|030 const|031 match|103 stdin|104 lines|014 return|022 region|025 assert|101 reduce|027 ensures|024 requires|029 continue|")
   if tag == 0 { 2 } else { tag }
 }
 
@@ -276,6 +235,7 @@ pub fn hex_nibble(b: u8) -> i64 {
 
 // Caller has checked the backslash and the following byte. Validate
 // the same escape once for strings, byte literals, the VM and native code.
+#inline(never)
 fn escaped_byte(src: &[u8], pos: usize, end: usize) -> i64 {
   let esc = src[pos+1]
   if esc == 120u8 && pos+3 < end {
@@ -317,6 +277,7 @@ fn lex_at(src: &[u8], src_len: usize, tok_kind: &mut [i64], tok_start: &mut [usi
   let mut ntok = first
   let mut saw_newline: i64 = 0
   let mut nesting: usize = 0
+  let mut parens: i64 = 0
 
   while pos < src_len {
     let b = src[pos]
@@ -512,8 +473,9 @@ fn lex_at(src: &[u8], src_len: usize, tok_kind: &mut [i64], tok_start: &mut [usi
           nesting -= 1
         }
       }
+      if kind == 60 { parens += 1 } else if kind == 61 && parens > 0 { parens -= 1 }
       tok_kind[ntok] = kind
-      if kind == 60 || kind == 41 || kind == 58 || kind == 64 { value = saw_newline }
+      if kind == 60 || kind == 64 || ((kind == 41 || kind == 58) && parens == 0) { value = saw_newline }
       pos += adv
     }
     tok_start[ntok] = start
@@ -914,9 +876,10 @@ pub fn parse_expr_inner(
     let name_l = if constructor { 8 } else { tok_len[pos] as i64 }
     let next_p = if tk != 2 { pos } else if constructor { pos + ((-tok_val[pos+1]) & 15) as usize } else { pos + 1 }
     state[0] = next_p as i64
-    if tk != 2 || (tok_kind[next_p] == 60 && tok_val[next_p] == 0) {
+    let braced = tk == 2 && !constructor && tok_kind[next_p] == 62 && tok_kind[next_p + 1] == 2 && tok_kind[next_p + 2] == 67
+    if tk != 2 || braced || (tok_kind[next_p] == 60 && tok_val[next_p] == 0) {
       // Buffer this node's children while nested calls append their own ranges.
-      let close = if array { 65 } else { 61 }
+      let close = if braced { 63 } else if array { 65 } else { 61 }
       advance_slot(state)
       let mut count = 0usize
       let mut shape = if group { state[8] } else { 0 }
@@ -940,6 +903,15 @@ pub fn parse_expr_inner(
         }
         let local_args = alloc<i64>(slots) in call_args_reg
         while cur_tok(tok_kind, state) != close {
+          if braced {
+            let fp = state[0] as usize
+            if tok_kind[fp] != 2 { state[2] = 3; return -1 }
+            if count + 2usize > slots { state[2] = 9; return -1 }
+            local_args[count] = fp as i64
+            advance_slot(state)
+            if !expect_token(tok_kind, state, 67) { return -1 }
+            count += 1usize
+          }
           let ae = parse_expr(tok_kind, tok_start, tok_len, tok_val, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, state, 1)
           if ae < 0 { return -1 }
           if count >= slots { state[2] = 9; return -1 }
@@ -969,7 +941,7 @@ pub fn parse_expr_inner(
           for i in 0..count { arg_pool[pool_start + i] = local_args[i] }
           state[3] = (pool_start + count) as i64
           if tk == 2 {
-            lhs = alloc_node(ast_kind, ast_a, ast_b, ast_c, ast_d, state, 5, name_s, name_l, pool_start as i64, count as i64)
+            lhs = alloc_node(ast_kind, ast_a, ast_b, ast_c, ast_d, state, 5, name_s, name_l, pool_start as i64, if braced { -1 - (count >> 1) as i64 } else { count as i64 })
           } else {
             lhs = alloc_node(ast_kind, ast_a, ast_b, ast_c, ast_d, state, 13, pool_start as i64, count as i64, shape, 0)
           }
@@ -2070,7 +2042,7 @@ pub fn parse_record(src: &[u8], kind: &[i64], start: &[usize], size: &[usize],
   while kind[state[0] as usize] != close {
     if !tuple && kind[state[0] as usize] == 11 { advance_slot(state) }
     let field = state[0] as usize
-    if kind[field] != 2 { state[2] = 3; return }
+    if kind[field] != 2 || (!tuple && token_is(src, start, size, field, "copy")) { state[2] = 3; return }
     if !tuple {
       let mut prior = rec + 3
       while prior < next {
@@ -2345,7 +2317,7 @@ fn print_shape(src: &[u8], kind: &[i64], a: &[i64], b: &[i64], c: &[i64], d: &[i
     return if tag >= 10 { 6 } else if tag == 5 { 1 } else if tag < 0 { 2 } else { 0 }
   }
   if k == 10 && node_d >= 2 && node_c == 3 { return 0 }
-  if k == 10 && node_d >= 1 { return 6 }
+  if k == 10 && (node_d >= 1 || node_d == -2) { return 6 }
   if k == 10 || (k == 7 && kind[node_b as usize] == 25 && d[node_b as usize] < 0) {
     let base = print_shape(src, kind, a, b, c, d, pool, fn_ns, fn_nl, fn_cnt, names, widths, meta, node_a as usize)
     if base == 3 || base == 6 || base == 7 { return 0 }
@@ -3552,11 +3524,11 @@ pub fn check_and_lower_expr_inner(
     if !check_and_lower_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_argc, fn_cnt, sym_ns, sym_nl, bc_op, bc_a, bc_b, meta, node_a) { return }
     let tag = numeric_tag(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, meta, node_a)
     if node_c == 8 && span_eq_lit(src, node_b as usize, 8, "as_bytes") {
-      if storage_root(meta, meta[types + node_a as usize]) != 2 ||
-         tag != 4 {
+      let sr = storage_root(meta, meta[types + node_a as usize])
+      if !((sr == 2 && tag == 4) || sr == 1) {
         fail_at(meta, 54, node_b + 1); return
       }
-      ast_d[n] = 1
+      ast_d[n] = if sr == 1 { -2 } else { 1 }
       meta[types + n] = 2
       mark_shared(meta, n)
       return
@@ -3889,6 +3861,34 @@ pub fn check_and_lower_expr_inner(
       meta[16 + sym_cnt] = saved
       leave_scope(meta, outer as usize)
     }
+  } else if k == 30 {
+    let is_copy = node_c == 9
+    let dest = node_a as usize
+    let arg = ast_d[n] as usize
+    let mut dtag = 0i64; let mut atag = 0i64
+    for j in 0..2 {
+      let sub = if j == 0 { node_a } else { ast_d[n] }
+      if !check_and_lower_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_argc, fn_cnt, sym_ns, sym_nl, bc_op, bc_a, bc_b, meta, sub) { return }
+      let t = numeric_tag(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, meta, sub)
+      if j == 0 { dtag = t } else { atag = t }
+    }
+    let layout = list_type(meta, meta[types + dest])
+    let dk = element_kind(dtag); let ak = element_kind(atag)
+    let mut err = if layout < 2 { 47 }
+      else if shared(meta, dest) || (!is_copy && shared(meta, arg)) { 59 }
+      else if dtag >= 2833 || atag >= 2833 { 28 }
+      else if !same_storage(meta, if is_copy { layout } else { layout - 2 }, meta[types + arg]) { if is_copy { 52 } else { 50 } }
+      else if dk != ak && (is_copy || layout >= 4 || dk < 0 || ak < 0) { 52 }
+      else { 0 }
+    if err == 0 {
+      let dn = if ast_kind[dest] == 14 || ast_kind[dest] == 7 { ast_a[dest] as usize } else { dest }
+      let ds = if ast_kind[dn] == 2 { lookup_node(src, sym_ns, sym_nl, meta[3] as usize, ast_a, ast_b, dn) } else { -1 }
+      if ds >= 0 {
+        view_touch(meta, ds, -1, 0, 1)
+        if meta[529] > 0 && meta[529] > ds { err = 37 }
+      }
+    }
+    if err != 0 { storage_error(ast_kind, ast_a, ast_c, meta, dest, err); return }
   }
   // Check byte positions before an alias can hide the original range or
   // allocation. A bare element tag cannot distinguish a number from a list.
@@ -6319,10 +6319,7 @@ pub fn ir_emit_str_global(out: &mut [u8], pos: &mut [usize], src: &[u8], node_id
 // The native integer ABI carries both signed and unsigned values in i64.
 // Right shift follows the value being shifted, never the shift count.
 pub fn integer_tag(src: &[u8], pos: usize, width: usize) -> i64 {
-  if width == 2 { return lookup_word(src,pos,width,"004 u8|008 i8|") }
-  if width == 3 { return lookup_word(src,pos,width,"003 i32|002 u32|001 u64|006 u16|007 i16|") }
-  if span_eq_lit(src,pos,width,"char") { return 2 }
-  if span_eq_lit(src,pos,width,"usize") { 1 } else { 0 }
+  lookup_any(src, pos, width, "004 u8|008 i8|003 i32|002 u32|001 u64|006 u16|007 i16|002 char|001 usize|")
 }
 
 pub fn literal_integer(src: &[u8], start: usize) -> i64 {
@@ -6402,7 +6399,7 @@ pub fn numeric_tag(src: &[u8], kind: &[i64], a: &[i64], b: &[i64], c: &[i64], d:
     else if k == 7 && node_c == 2 { return node_d }
     else if k == 7 && node_d == 5 { return 5 }
     else if k == 10 && node_d == -100 { return 0 }
-    else if k == 10 && node_d >= 1 { return if node_c == 3 { 1 } else { 4 } }
+    else if k == 10 && (node_d >= 1 || node_d == -2) { return if node_c == 3 { 1 } else { 4 } }
     else if k == 7 || k == 14 || k == 4 { n = node_a as usize }
     else if k == 11 && kind[node_b as usize] == 1 {
       let tag = numeric_tag(src, kind, a, b, c, d, pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, info, node_b)
@@ -6448,7 +6445,7 @@ pub fn numeric_tag(src: &[u8], kind: &[i64], a: &[i64], b: &[i64], c: &[i64], d:
 }
 
 pub fn is_float_type_name(src: &[u8], s: usize, l: usize) -> i64 {
-  lookup_word(src, s, l, "002 f32|001 f64|")
+  lookup_any(src, s, l, "002 f32|001 f64|")
 }
 
 #inline(never)
@@ -6570,16 +6567,16 @@ pub fn round_f32(out: &mut [u8], pos: &mut [usize], info: &mut [i64], src_reg: i
 fn builtin_symbol(out: &mut [u8], pos: &mut [usize], id: i64) {
   let key = if id == 45 { 38 } else { id }
   if key < 1 || key > 144 { pos[0] = out.len + 1; return }
-  let sizes = "00000000100013000000000000000000 00001109091216161510170405040303 03030405000017181918170000232221 25261521282019273228232021201921 21202021202021202021202024262524 25313135215104262135332952412828 28262828262630242526171635371326 00000000000000000000040014080810 09000409061508090807061111091109 10"
-  let width = table_entry(sizes, key) as usize
-  let names = builtin_names(width)
-  let mut base = 0usize
-  while base + width + 5 <= names.len {
-    if word_id(names, base) == key {
-      for j in 0usize..width { ir_push_u8(out, pos, str_byte(names, base + 4 + j)) }
+  let names = all_builtins()
+  let mut p = 0usize
+  while p < names.len {
+    let mut e = p + 4
+    while str_byte(names, e) != 124u8 { e += 1 }
+    if word_id(names, p) == key {
+      for j in (p + 4)..e { ir_push_u8(out, pos, str_byte(names, j)) }
       return
     }
-    base += width + 5
+    p = e + 1
   }
   pos[0] = out.len + 1
 }
@@ -6881,25 +6878,15 @@ pub fn emit_llvm_ir_expr(
       let l_end = l_short + 2
       ir_meta[1] = l_short + 3
       ir_three(out, pos, "  # = icmp ne i64 #, 0\n  br i1 #, label ", c1, r1, c1)
-      if op_tok == 54 {
-        ir_two(out, pos, "~, label ~", l_rhs, l_short)
-      } else {
-        ir_two(out, pos, "~, label ~", l_short, l_rhs)
-      }
-      ir_push_u8(out, pos, 10u8)
-
-      ir_two(out, pos, "L$:\n  br label ~\n", l_short, l_end)
-
-      ir_emit_lbl_def(out, pos, l_rhs)
+      ir_two(out, pos, "~, label ~\n", if op_tok == 54 { l_rhs } else { l_short }, if op_tok == 54 { l_short } else { l_rhs })
+      ir_three(out, pos, "L$:\n  br label ~\nL$:\n", l_short, l_end, l_rhs)
       ir_meta[10] = l_rhs
       let r2 = emit_llvm_ir_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, out, pos, ir_meta, node_c)
       let c2 = reserve_slots(ir_meta, 2)
       let r2z = c2 + 1
       ir_regs(out, pos, "  # = icmp ne i64 #, 0\n  # = zext i1 # to i64\n  br label ", c2, r2, r2z, c2)
-      ir_one(out, pos, "~\n", l_end)
       let rhs_end = ir_meta[10]
-
-      ir_emit_lbl_def(out, pos, l_end)
+      ir_two(out, pos, "~\nL$:\n", l_end, l_end)
       ir_meta[10] = l_end
       let rz = next_slot(ir_meta)
       ir_one(out, pos, "  #", rz)
@@ -7004,18 +6991,17 @@ pub fn emit_llvm_ir_expr(
         left = integer_field(out,pos,ir_meta,r1,tag)
       }
       let r = reserve_slots(ir_meta, if word { 2 } else { 1 })
+      let uns = integer_unsigned(tag)
       ir_one(out,pos,if op_tok == 40 { "  # = add" }
         else if op_tok == 41 { "  # = sub" }
         else if op_tok == 42 { "  # = mul" }
-        else if op_tok == 43 && integer_unsigned(tag) { "  # = udiv" }
-        else if op_tok == 44 && integer_unsigned(tag) { "  # = urem" }
-        else if op_tok == 43 { "  # = sdiv" }
-        else if op_tok == 44 { "  # = srem" }
+        else if op_tok == 43 { if uns { "  # = udiv" } else { "  # = sdiv" } }
+        else if op_tok == 44 { if uns { "  # = urem" } else { "  # = srem" } }
         else if op_tok == 58 { "  # = and" }
         else if op_tok == 71 { "  # = or" }
         else if op_tok == 70 { "  # = xor" }
         else if op_tok == 73 { "  # = shl" }
-        else if integer_unsigned(tag) { "  # = lshr" } else { "  # = ashr" },r)
+        else if uns { "  # = lshr" } else { "  # = ashr" },r)
       ir_two(out, pos, if word { " i32 #, #\n" } else { " i64 #, #\n" }, left, right)
       ir_meta[8] = 0
       ir_meta[9] = 0
@@ -7550,10 +7536,11 @@ pub fn emit_llvm_ir_expr(
     } else if ir_meta[565] != 0 {
       // Nested indices can stay in the result register for the next load.
       let at = node_b as usize
-      if ast_kind[at] == 1 && ast_a[at] == 0 {
+      let idx = ast_a[at]
+      if ast_kind[at] == 1 && idx == 0 {
         ir_two(out, pos, "  # = call preserve_mostcc i64 @__ph_first(i64 #)\n", rv, rb)
-      } else if ast_kind[at] == 1 && (ast_a[at] as u64) < 16u64 {
-        ir_three(out, pos, "  # = call preserve_mostcc i64 @__ph_index$(i64 #)\n", rv, ast_a[at], rb)
+      } else if ast_kind[at] == 1 && ((idx as u64) < 16u64 || (idx >= 528 && idx <= 530) || (idx >= 565 && idx <= 578) || idx == 656) {
+        ir_three(out, pos, "  # = call preserve_mostcc i64 @__ph_index$(i64 #)\n", rv, idx, rb)
       } else {
         ir_three(out, pos, "  # = call preserve_mostcc i64 @__ph_fetch(i64 #, i64 #)\n", rv, ri, rb)
       }
@@ -7619,15 +7606,17 @@ pub fn emit_llvm_ir_expr(
     // A call consumed by .len produces only a scalar here. Release its
     // temporary allocations now. Published values use the normal pin barrier.
     let scope = ir_meta[0]
-    let temporary = ir_meta[11] >= 2 && ast_kind[node_a as usize] == 5 && !(k == 10 && ast_d[n] == 1)
+    let dm = ast_d[n]
+    let as_bytes = k == 10 && (dm == 1 || dm == -2)
+    let temporary = ir_meta[11] >= 2 && ast_kind[node_a as usize] == 5 && !as_bytes
     if temporary {
       advance_slot(ir_meta)
       ir_one(out, pos, "  # = call ptr @__ph_mark()\n", scope)
     }
     let rb = emit_llvm_ir_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, out, pos, ir_meta, node_a)
-    if k == 10 && ast_d[n] == 1 {
+    if as_bytes {
       let checked = next_slot(ir_meta)
-      ir_two(out, pos, "  # = call i64 @__ph_bytes(i64 #)\n", checked, rb)
+      ir_two(out, pos, if dm == -2 { "  # = call i64 @__ph_str_bytes(i64 #)\n" } else { "  # = call i64 @__ph_bytes(i64 #)\n" }, checked, rb)
       return checked
     }
     let rp = reserve_slots(ir_meta, 3)
@@ -7653,22 +7642,16 @@ pub fn emit_llvm_ir_expr(
     let l_end = l_then + 2
     ir_meta[1] = l_end + 1
     ir_regs(out, pos, "  # = icmp ne i64 #, 0\n  br i1 #, label ~, label ", cmp, cv, cmp, l_then)
-    ir_one(out, pos, "~\n", l_else)
-
-    ir_emit_lbl_def(out, pos, l_then)
+    ir_two(out, pos, "~\nL$:\n", l_else, l_then)
     ir_meta[10] = l_then
     let rt = emit_llvm_ir_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, out, pos, ir_meta, node_b)
     let then_end = ir_meta[10]
     let single = if ir_meta[575] == rt { ir_meta[574] } else { -1 }
-    ir_one(out, pos, "  br label ~\n", l_end)
-
-    ir_emit_lbl_def(out, pos, l_else)
+    ir_two(out, pos, "  br label ~\nL$:\n", l_end, l_else)
     ir_meta[10] = l_else
     let re = emit_llvm_ir_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, out, pos, ir_meta, node_c)
     let else_end = ir_meta[10]
-    ir_one(out, pos, "  br label ~\n", l_end)
-
-    ir_emit_lbl_def(out, pos, l_end)
+    ir_two(out, pos, "  br label ~\nL$:\n", l_end, l_end)
     ir_meta[10] = l_end
     let res = next_slot(ir_meta)
     if ir_meta[573] != 0 && single >= 0 && ir_meta[575] == re {
@@ -7951,6 +7934,10 @@ pub fn emit_llvm_ir_expr(
       ir_meta[2] = outer
       return v
     }
+  } else if k == 30 {
+    let rb = emit_llvm_ir_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, out, pos, ir_meta, node_a)
+    let rv = emit_llvm_ir_expr(src, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, fn_ns, fn_nl, fn_cnt, sym_ns, sym_nl, out, pos, ir_meta, ast_d[n])
+    ir_three(out, pos, "  call void @__ph_fc(i64 #, i64 #, i64 $)\n", rb, rv, node_c - 4)
   }
   ir_meta[8] = 0
   0
@@ -9438,9 +9425,7 @@ pub fn emit_llvm_ir_block(
       let l_body = ir_meta[1] + 1
       let l_end = ir_meta[1] + 2
       ir_meta[1] = l_end + 1
-      ir_one(out, pos, "  br label ~\n", l_cond)
-
-      ir_emit_lbl_def(out, pos, l_cond)
+      ir_two(out, pos, "  br label ~\nL$:\n", l_cond, l_cond)
       ir_meta[3] = 0
       // On entry and after continue, refill only if the buffer is empty.
       // Within a full buffer there is no input call in the hot loop.
@@ -9485,11 +9470,8 @@ pub fn emit_llvm_ir_block(
       let bound = ir_meta[0] + 3
       if split != 0 {
         ir_meta[529] = split
-        ir_emit_lbl_def(out, pos, l_end + 1)
-        // Stop at the earlier of a partial read and three 64-byte batches.
-        // A counted body cannot refill stdin, return or leave the loop early.
         let r = reserve_slots(ir_meta, 4)
-        ir_three(out, pos, "  # = load i64, ptr @__ph_stdin_pos\n  # = icmp ult i64 #, 192\n", r, r + 1, cv)
+        ir_regs(out, pos, "L$:\n  # = load i64, ptr @__ph_stdin_pos\n  # = icmp ult i64 #, 192\n", l_end + 1, r, r + 1, cv)
         ir_three(out, pos, "  # = select i1 #, i64 #, i64 192\n", r + 2, r + 1, cv)
         ir_three(out, pos, "  # = add i64 #, #\n", bound, r, r + 2)
         stream_transfer(out, pos, ir_meta, true)
@@ -9636,9 +9618,7 @@ pub fn emit_llvm_ir_block(
         ir_push_str(out, pos, " = icmp slt i64 ")
       }
       ir_regs(out, pos, "#, #\n  br i1 #, label ~, label ", r_iv, r_ev, r_cmp, l_body)
-      ir_one(out, pos, "~\n", l_end)
-
-      ir_emit_lbl_def(out, pos, l_body)
+      ir_two(out, pos, "~\nL$:\n", l_end, l_body)
       ir_meta[3] = 0
       let prev_exit = ir_meta[4]
       let prev_cont = ir_meta[5]
@@ -10026,7 +10006,7 @@ other:
     if dense || host {
       ir_push_str(out, pos, "  %real = icmp eq i64 %width, 4\n  br i1 %real, label %float, label %long\nfloat:\n  %fp = getelementptr float, ptr %data, i64 %index\n  %dbl = bitcast i64 %value to double\n  %fv = call float @__ph_demote(double %dbl)\n  store float %fv, ptr %fp, align 4, !noalias !13\n  ret void\nlong:\n")
     }
-    ir_push_str(out, pos, "  %wp = getelementptr i64, ptr %data, i64 %index\n  store i64 %value, ptr %wp, align 8, !noalias !13\n  ret void\n}\n\n")
+    ir_push_str(out, pos, "  %wp = getelementptr i64, ptr %data, i64 %index\n  store i64 %value, ptr %wp, align 8, !noalias !13\n  ret void\n}\n\ndefine internal void @__ph_fc(i64 %d,i64 %x,i64 %c) minsize nounwind {\ne:\n%p=inttoptr i64 %d to ptr\n%a=getelementptr i64,ptr %p,i64 -1\n%n=load i64,ptr %a,align 8\n%k=icmp ne i64 %c,0\nbr i1 %k,label %ck,label %h\nck:\n%q=inttoptr i64 %x to ptr\n%b=getelementptr i64,ptr %q,i64 -1\n%m=load i64,ptr %b,align 8\n%ok=icmp eq i64 %n,%m\nbr i1 %ok,label %h,label %bad\nbad:\ncall void @exit(i32 1)\nunreachable\nh:\n%i=phi i64 [0,%e],[0,%ck],[%j,%st]\n%lt=icmp ult i64 %i,%n\nbr i1 %lt,label %bd,label %dn\nbd:\nbr i1 %k,label %rd,label %st\nrd:\n%lv=call i64 @__ph_load(i64 %x,i64 %i)\nbr label %st\nst:\n%v=phi i64 [%x,%bd],[%lv,%rd]\ncall void @__ph_store(i64 %d,i64 %i,i64 %v)\n%j=add i64 %i,1\nbr label %h\ndn:\nret void\n}\n")
     if dense && !compact {
       // Keep integer and byte reads small. A different runtime width
       // always falls back to the full conversion with the same bounds.
@@ -10912,7 +10892,7 @@ fn ir_range_views(out: &mut [u8], pos: &mut [usize], workers: bool, local: bool,
 }
 
 pub fn ir_emit_rt_cli_arg_bytes(out: &mut [u8], pos: &mut [usize]) {
-    ir_push_str(out, pos, "define internal i64 @__ph_rt_cli_arg_bytes(i64 %idx, i64 %buf_i) minsize nounwind {\nentry:\n  %ac32 = load i32, ptr @.ph_argc, align 4\n  %ac = sext i32 %ac32 to i64\n  %ok1 = icmp sge i64 %idx, 0\n  %ok2 = icmp slt i64 %idx, %ac\n  %ok = and i1 %ok1, %ok2\n  br i1 %ok, label %go, label %fail\nfail:\n  ret i64 0\ngo:\n  %av = load ptr, ptr @.ph_argv, align 8\n  %ap = getelementptr ptr, ptr %av, i64 %idx\n  %s = load ptr, ptr %ap, align 8\n  %view_bp = inttoptr i64 %buf_i to ptr\n  %bp = load ptr, ptr %view_bp, align 8\n  %lp = getelementptr i64, ptr %view_bp, i64 -1\n  %cap = load i64, ptr %lp, align 8\n  br label %loop\nloop:\n  %i = phi i64 [ 0, %go ], [ %inext, %store ]\n  %lt = icmp slt i64 %i, %cap\n  br i1 %lt, label %rd, label %done\nrd:\n  %cp = getelementptr i8, ptr %s, i64 %i\n  %ch = load i8, ptr %cp, align 1\n  %nz = icmp ne i8 %ch, 0\n  br i1 %nz, label %store, label %done\nstore:\n  %ch64 = zext i8 %ch to i64\n  call void @__ph_store(i64 %buf_i, i64 %i, i64 %ch64)\n  %inext = add i64 %i, 1\n  br label %loop\ndone:\n  ret i64 %i\n}\n\n")
+    ir_push_str(out, pos, "define internal i64 @__ph_rt_cli_arg_bytes(i64 %idx, i64 %buf_i) minsize nounwind {\nentry:\n%ac32 = load i32, ptr @.ph_argc, align 4\n%ac = sext i32 %ac32 to i64\n%ok1 = icmp sge i64 %idx, 0\n%ok2 = icmp slt i64 %idx, %ac\n%ok = and i1 %ok1, %ok2\nbr i1 %ok, label %go, label %fail\nfail:\nret i64 0\ngo:\n%av = load ptr, ptr @.ph_argv, align 8\n%ap = getelementptr ptr, ptr %av, i64 %idx\n%s = load ptr, ptr %ap, align 8\n%view_bp = inttoptr i64 %buf_i to ptr\n%bp = load ptr, ptr %view_bp, align 8\n%lp = getelementptr i64, ptr %view_bp, i64 -1\n%cap = load i64, ptr %lp, align 8\nbr label %loop\nloop:\n%i = phi i64 [ 0, %go ], [ %inext, %store ]\n%lt = icmp slt i64 %i, %cap\nbr i1 %lt, label %rd, label %done\nrd:\n%cp = getelementptr i8, ptr %s, i64 %i\n%ch = load i8, ptr %cp, align 1\n%nz = icmp ne i8 %ch, 0\nbr i1 %nz, label %store, label %done\nstore:\n%ch64 = zext i8 %ch to i64\ncall void @__ph_store(i64 %buf_i, i64 %i, i64 %ch64)\n%inext = add i64 %i, 1\nbr label %loop\ndone:\nret i64 %i\n}\n\n")
 }
 
 // Stream packed bytes directly. Word arrays use a bounded staging
@@ -10936,7 +10916,7 @@ pub fn ir_emit_read_span(out: &mut [u8], pos: &mut [usize]) {
 pub fn ir_emit_rt_read_stdin_line(out: &mut [u8], pos: &mut [usize]) {
     ir_push_str(out, pos, "define internal i64 @__ph_rt_read_stdin_line(i64 %buf_i, i1 %range, i64 %start, i64 %end) {\n")
     ir_emit_read_span(out, pos)
-    ir_push_str(out, pos, "  br label %loop\nloop:\n  %n = phi i64 [ 0, %ready ], [ %n_next, %cont ]\n  %saw = phi i1 [ false, %ready ], [ true, %cont ]\n  %avail = call i64 @__ph_stdin_avail()\n  %failed = icmp slt i64 %avail, 0\n  br i1 %failed, label %failure, label %ok\nfailure:\n  ret i64 -7\nok:\n  %eof = icmp eq i64 %avail, 0\n  br i1 %eof, label %on_eof, label %not_eof\non_eof:\n  br i1 %saw, label %on_nl, label %empty\nempty:\n  ret i64 -1\nnot_eof:\n  %c = call i32 @__ph_getchar()\n  %is_nl = icmp eq i32 %c, 10\n  br i1 %is_nl, label %on_nl, label %not_nl\non_nl:\n  %has_prev = icmp sgt i64 %n, 0\n  br i1 %has_prev, label %chk_cr, label %ret_n\nchk_cr:\n  %pm1 = sub i64 %n, 1\n  %index = add i64 %start, %pm1\n  %pv = call i64 @__ph_load(i64 %buf_i, i64 %index)\n  %is_cr = icmp eq i64 %pv, 13\n  %n_strip = select i1 %is_cr, i64 %pm1, i64 %n\n  ret i64 %n_strip\nret_n:\n  ret i64 %n\nnot_nl:\n  %fits = icmp slt i64 %n, %cap\n  br i1 %fits, label %store, label %cont\nstore:\n  %c64 = zext i32 %c to i64\n  %slot = add i64 %start, %n\n  call void @__ph_store(i64 %buf_i, i64 %slot, i64 %c64)\n  %n_inc = add i64 %n, 1\n  br label %cont\ncont:\n  %n_next = phi i64 [ %n_inc, %store ], [ %n, %not_nl ]\n  br label %loop\n}\n\n")
+    ir_push_str(out, pos, "  br label %loop\nloop:\n%n = phi i64 [ 0, %ready ], [ %n_next, %cont ]\n%saw = phi i1 [ false, %ready ], [ true, %cont ]\n%avail = call i64 @__ph_stdin_avail()\n%failed = icmp slt i64 %avail, 0\nbr i1 %failed, label %failure, label %ok\nfailure:\nret i64 -7\nok:\n%eof = icmp eq i64 %avail, 0\nbr i1 %eof, label %on_eof, label %not_eof\non_eof:\nbr i1 %saw, label %on_nl, label %empty\nempty:\nret i64 -1\nnot_eof:\n%c = call i32 @__ph_getchar()\n%is_nl = icmp eq i32 %c, 10\nbr i1 %is_nl, label %on_nl, label %not_nl\non_nl:\n%has_prev = icmp sgt i64 %n, 0\nbr i1 %has_prev, label %chk_cr, label %ret_n\nchk_cr:\n%pm1 = sub i64 %n, 1\n%index = add i64 %start, %pm1\n%pv = call i64 @__ph_load(i64 %buf_i, i64 %index)\n%is_cr = icmp eq i64 %pv, 13\n%n_strip = select i1 %is_cr, i64 %pm1, i64 %n\nret i64 %n_strip\nret_n:\nret i64 %n\nnot_nl:\n%fits = icmp slt i64 %n, %cap\nbr i1 %fits, label %store, label %cont\nstore:\n%c64 = zext i32 %c to i64\n%slot = add i64 %start, %n\ncall void @__ph_store(i64 %buf_i, i64 %slot, i64 %c64)\n%n_inc = add i64 %n, 1\nbr label %cont\ncont:\n%n_next = phi i64 [ %n_inc, %store ], [ %n, %not_nl ]\nbr label %loop\n}\n\n")
 }
 
 // A single cursor keeps byte, line and bulk reads in order. Refill only
@@ -16266,32 +16246,41 @@ fn emit_module(
     let mut read_all = false
     let mut byte_argument = false
     let mut bytes_view = false
+    let mut str_bytes_view = false
     let mut search = false
     let mut rotate = false
     let mut range_slots = workers
     for i in 0..ast_cnt {
       // The line reader may already have lowered is_space or is_alnum.
-      if ast_kind[i] == 28 { byte_argument = true }
-      if ast_kind[i] == 3 && ast_a[i] == 19 { search = true }
-      if ast_kind[i] == 26 {
+      let ki = ast_kind[i]
+      if ki == 28 { byte_argument = true }
+      if ki == 3 && ast_a[i] == 19 { search = true }
+      if ki == 26 {
         uses_files = true
         let di = ast_d[i]; if di == 11 || di == 12 || di >= 14 { file_details = true }
       }
-      if ast_kind[i] == 10 && ast_d[i] == 1 && ast_c[i] == 8 { bytes_view = true }
-      if ast_kind[i] == 7 && ast_d[i] == -1 { enabled[1] = 1 }
-      if ast_kind[i] == 14 {
+      if ki == 10 && ast_c[i] == 8 {
+        if ast_d[i] == 1 { bytes_view = true }
+        if ast_d[i] == -2 { str_bytes_view = true; enabled[0] = 1 }
+      }
+      if ki == 7 && ast_d[i] == -1 { enabled[1] = 1 }
+      if ki == 14 {
         enabled[0] = 1
         if ast_d[i] < 0 { range_slots = true }
         if ast_d[i] >= 11 && !workers { rotate = true }
       }
-      if ast_kind[i] == 13 && ast_c[i] <= 0 { compact = false; pack_arrays = false }
-      if ast_kind[i] == 13 && ast_c[i] < 0 {
-        if ast_b[i] == 0 && ast_a[i] == 1 { frames = true; enabled[14] = 1; batch = false }
+      if ki == 13 {
+        if ast_c[i] <= 0 { compact = false; pack_arrays = false }
+        if ast_c[i] < 0 {
+          text_slots = true
+          if ast_b[i] == 0 && ast_a[i] == 1 { frames = true; enabled[14] = 1; batch = false }
+        }
       }
-      if ast_kind[i] == 8 && ast_d[i] == 1 { text_slots = true }
-      if ast_kind[i] == 13 && ast_c[i] < 0 { text_slots = true }
-      if ast_kind[i] == 8 && is_float_type_name(src, ast_b[i] as usize, ast_c[i] as usize) == 2 { singles = true }
-      if ast_kind[i] == 5 {
+      if ki == 8 {
+        if ast_d[i] == 1 { text_slots = true }
+        if is_float_type_name(src, ast_b[i] as usize, ast_c[i] as usize) == 2 { singles = true }
+      }
+      if ki == 5 {
         if ast_b[i] == 0 { stream = true }
         let builtin = call_builtin(src, fn_ns, fn_nl, fn_cnt, ast_a[i], ast_b[i])
         // A byte or line read uses the shared refill path. Mixed I/O
@@ -16685,6 +16674,18 @@ done:
   ret i64 %handle
 }\n")
     }
+    if str_bytes_view {
+      ir_push_str(out, pos, "define internal i64 @__ph_str_bytes(i64 %s) alwaysinline {
+  %p = inttoptr i64 %s to ptr
+  %l = getelementptr i8, ptr %p, i64 -8
+  %n = load i64, ptr %l, align 8
+  %v = call ptr @__ph_buffer(i64 %n, i64 1)
+  %d = load ptr, ptr %v, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %p, i64 %n, i1 false)
+  %o = ptrtoint ptr %v to i64
+  ret i64 %o
+}\n")
+    }
     if stream {
       // Both incoming edges prove pos < end. A break leaves the next byte
       // unread. Short reads and fills still use the same buffered reader.
@@ -16964,8 +16965,9 @@ other:
       ir_push_str(out, pos, "define internal void @__ph_fail() noinline noreturn nounwind minsize {\n  call void @exit(i32 1)\n  unreachable\n}\ndefine internal preserve_mostcc i64 @__ph_fetch(i64 %i, i64 %h) noinline minsize nounwind memory(read) {\n  %x = call i64 @__ph_load(i64 %h, i64 %i) alwaysinline\n  ret i64 %x\n}\ndefine internal preserve_mostcc i64 @__ph_first(i64 %h) noinline minsize nounwind memory(read) {\n  %x = tail call preserve_mostcc i64 @__ph_fetch(i64 0, i64 %h)\n  ret i64 %x\n}\n")
       // Share four-bit index constants across call sites. Every entry still
       // goes through the same checked load, including empty slices.
-      for i in 1..16 {
-        ir_two(out, pos, "define internal preserve_mostcc i64 @__ph_index$(i64 %h) noinline minsize nounwind memory(read) {\n  %x = tail call preserve_mostcc i64 @__ph_fetch(i64 $, i64 %h)\n  ret i64 %x\n}\n", i, i)
+      for i in 1..34 {
+        let k = if i < 16 { i } else if i < 19 { i + 512 } else if i < 33 { i + 546 } else { 656 }
+        ir_two(out, pos, "define internal preserve_mostcc i64 @__ph_index$(i64 %h) noinline minsize nounwind memory(read) {\n%x=tail call preserve_mostcc i64 @__ph_fetch(i64 $,i64 %h)\nret i64 %x\n}\n", k, k)
       }
     } else { ir_meta[565] = 0 }
     if uses_files { ir_emit_file_calls(out, pos, file_details, stream || buffered) }
@@ -17280,14 +17282,7 @@ entry:
 // Only file calls whose complete signatures and buffer lengths we can
 // check here. An environment value becomes a presence bit and length.
 fn file_operation(src: &[u8], at: usize, n: usize) -> i64 {
-  let names = if n == 4 { "004 link|007 open|010 read|011 mode|018 sink|" }
-    else if n == 5 { "002 write|003 close|008 pread|019 creat|020 lseek|" }
-    else if n == 6 { "005 rename|006 unlink|009 pwrite|013 isatty|015 status|021 getenv|022 strlen|" }
-    else if n == 7 { "001 mkstemp|" }
-    else if n == 8 { "014 snapshot|016 linkinfo|" }
-    else if n == 9 { "012 copy_stat|" }
-    else if n == 13 { "017 restore_times|" } else { "" }
-  lookup_word(src,at,n,names)
+  lookup_any(src, at, n, "004 link|007 open|010 read|011 mode|018 sink|002 write|003 close|008 pread|019 creat|020 lseek|005 rename|006 unlink|009 pwrite|013 isatty|015 status|021 getenv|022 strlen|001 mkstemp|014 snapshot|016 linkinfo|012 copy_stat|017 restore_times|")
 }
 
 fn file_call(src: &[u8], at: usize, n: usize) -> i64 {
@@ -17310,15 +17305,7 @@ fn file_arg(id: i64, i: usize) -> i64 {
 }
 
 fn prelude_bit(src: &[u8], at: usize, n: usize) -> i64 {
-  let entries = if n == 6 { "014 end_of|" }
-    else if n == 7 { "030 sort_up|" }
-    else if n == 8 { "029 count_up|041 eprintln|" }
-    else if n == 9 { "022 cmp_bytes|031 sort_down|036 load_le32|037 load_be32|" }
-    else if n == 10 { "038 store_le32|039 store_be32|" }
-    else if n == 11 { "032 sort_up_f64|040 cli_arg_len|" }
-    else if n == 13 { "033 sort_down_f64|" }
-    else { "" }
-  lookup_word(src,at,n,entries)
+  lookup_any(src, at, n, "014 end_of|030 sort_up|029 count_up|041 eprintln|022 cmp_bytes|031 sort_down|036 load_le32|037 load_be32|038 store_le32|039 store_be32|032 sort_up_f64|040 cli_arg_len|033 sort_down_f64|")
 }
 
 fn path_component(kind: &[i64], i: usize) -> bool {
@@ -17345,31 +17332,32 @@ fn import_text(src: &[u8], kind: &[i64], start: &[usize], width: &[usize], state
   if !path_component(kind, p) || !token_is(src, start, width, p, "std") { return false }
   p += 3
   if !path_component(kind, p) { return false }
-  let collection = token_is(src, start, width, p, "collections")
-  let strings = token_is(src, start, width, p, "str")
-  let io = token_is(src, start, width, p, "io")
-  if !io && !collection && !strings && !token_is(src, start, width, p, "text") { return false }
+  let ns = lookup_any(src, start[p], width[p], "001 collections|002 str|003 io|004 text|")
+  if ns == 0 { return false }
+  let collection = ns == 1
+  let io = ns == 3
   p += 3
   let group = kind[p] == 62
   if group { p += 1 }
   while true {
     if kind[p] != 2 { return false }
-    let ordering = if !io && !collection && !strings { names_order(src,start[p],width[p]) } else { 0 }
-    let id = if collection { 124 + collection_bit(src,start[p],width[p]) }
+    let sp = start[p]; let wp = width[p]
+    let ordering = if ns == 4 { names_order(src, sp, wp) } else { 0 }
+    let pb = prelude_bit(src, sp, wp)
+    let id = if collection { 124 + collection_bit(src, sp, wp) }
              else if ordering != 0 { 152 }
-
-             else if prelude_bit(src,start[p],width[p]) > 0 { let pb = prelude_bit(src,start[p],width[p]); pb+124 }
-             else { classify_builtin(src, start[p], width[p]) }
+             else if pb > 0 { pb + 124 }
+             else { classify_builtin(src, sp, wp) }
     if !(io && id == 3) {
       if io {
         if id != 164 && id != 165 { return false }
-      } else if (collection && id == 124) || id < 124 || id == 129 || id > 157 || (id == 136 || id == 143) != strings { return false }
+      } else if (collection && id == 124) || id < 124 || id == 129 || id > 157 || (id == 136 || id == 143) != (ns == 2) { return false }
       let flag = 1 << (id - 124)
       if ordering != 0 {
         if (meta[579] & ordering) != 0 { return false }
         meta[579] = meta[579] | ordering
       }
-      if (ordering == 0 && (meta[573] & flag) != 0) || (!collection && record_type(src, meta, start[p], width[p]) != 0) { return false }
+      if (ordering == 0 && (meta[573] & flag) != 0) || (!collection && record_type(src, meta, sp, wp) != 0) { return false }
       meta[573] = meta[573] | flag
     }
     p += 1
@@ -17782,9 +17770,7 @@ fn __s?_sort_entries_lex(b:&mut @) {
 }
 
 fn names_order(s:&[u8], p:usize, n:usize) -> i64 {
-  if span_eq_lit(s,p,n,"sort_names_list") { return 1 }
-  if span_eq_lit(s,p,n,"sort_names_map_i64") { return 2 }
-  0
+  lookup_any(s, p, n, "001 sort_names_list|002 sort_names_map_i64|")
 }
 
 fn collection_name(bit: i64) -> str {
@@ -17794,30 +17780,16 @@ fn collection_name(bit: i64) -> str {
 }
 
 fn collection_bit(s: &[u8], p: usize, n: usize) -> i64 {
-  for bit in 21..28 {
-    if bit != 22 && span_eq_lit(s, p, n, collection_name(bit)) { return bit }
-  }
-  0
+  lookup_any(s, p, n, "021 StrBuf|023 VecU8|024 VecI64|025 StrList|026 StrMap|027 StrMapI64|")
 }
 
 fn ultra_bit(src: &[u8], s: usize, n: usize) -> i64 {
-  let t = "01stdin|02map|02set|03lower|04words|05most_first|06count_char|07count_words|08nonempty_lines|09add|10ints|11zeros|12vec|13sum|14last|15alnum_lower|16rev|17format|18lines|19index_str|20trimmed_lines|21from|22int|23bsearch|24int_base|24to_base|"
-  let mut p = 0usize
-  while p < t.len {
-    let mut e = p + 2
-    while str_byte(t, e) != 124u8 { e += 1 }
-    if e - p - 2 == n {
-      let mut i = 0usize
-      while i < n && src[s + i] == str_byte(t, p + 2 + i) { i += 1 }
-      if i == n { return 1 << ((str_byte(t, p) as i64 - 48) * 10 + (str_byte(t, p + 1) as i64 - 48) - 1) }
-    }
-    p = e + 1
-  }
-  0
+  let id = lookup_any(src, s, n, "001 stdin|002 map|002 set|003 lower|004 words|005 most_first|006 count_char|007 count_words|008 nonempty_lines|009 add|010 ints|011 zeros|012 vec|013 sum|014 last|015 alnum_lower|016 rev|017 format|018 lines|019 index_str|020 trimmed_lines|021 from|022 int|023 bsearch|024 int_base|024 to_base|")
+  if id == 0 { 0 } else { 1 << (id - 1) }
 }
 
 fn ultra_source(ultra: i64, out: &mut [u8], pos: &mut [usize]) {
-  if (ultra & 2179076) != 0 { ir_push_str(out, pos, "
+  if (ultra & 10862692) != 0 { ir_push_str(out, pos, "
 fn __su_lower(s: &[u8]) -> &[u8] {
   region r {
     let out = alloc<u8>(s.len) in r
@@ -17857,6 +17829,68 @@ fn __su_int(s: &[u8]) -> i64 {
   while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 { v = v * 10u64 + (s[i] - 48u8) as u64; i += 1 }
   if neg { (0u64 - v) as i64 } else { v as i64 }
 }
+fn count_char(s: &[u8], t: u8) -> usize {
+  let mut n = 0usize
+  for i in 0usize..s.len { if s[i] == t { n += 1 } }
+  n
+}
+fn count_words(s: &[u8]) -> usize {
+  let mut n = 0usize
+  let mut w = false
+  for i in 0usize..s.len {
+    let b = s[i]
+    if b == 32u8 || (b >= 9u8 && b <= 13u8) { w = false }
+    else if !w { w = true; n += 1 }
+  }
+  n
+}
+fn rev(s: &[u8]) -> &[u8] {
+  region r {
+    let out = alloc<u8>(s.len) in r
+    for i in 0usize..s.len { out[i] = s[s.len - 1usize - i] }
+    return out
+  }
+}
+fn index_str(c: u8, s: str) -> i64 {
+  for i in 0usize..s.len { if str_byte(s, i) == c { return i as i64 } }
+  -1
+}
+fn int_base(s: &[u8], b: i64) -> i64 {
+  let mut i = 0usize
+  while i < s.len && s[i] <= 32u8 { i += 1 }
+  let neg = i < s.len && s[i] == 45u8
+  if neg || (i < s.len && s[i] == 43u8) { i += 1 }
+  let mut v = 0u64
+  while i < s.len {
+    let c = s[i]
+    let d = if c >= 48u8 && c <= 57u8 { c - 48u8 }
+      else if c >= 65u8 && c <= 90u8 { c - 55u8 }
+      else if c >= 97u8 && c <= 122u8 { c - 87u8 }
+      else { 99u8 }
+    if (d as i64) >= b { break }
+    v = v * (b as u64) + (d as u64)
+    i += 1
+  }
+  if neg { (0u64 - v) as i64 } else { v as i64 }
+}
+fn to_base(n: i64, b: i64) -> &[u8] {
+  region r {
+    let out = alloc<u8>(68) in r
+    if b < 2 || b > 36 { return out[0usize..0usize] }
+    let neg = n < 0
+    let mut x = if neg { 0u64 - n as u64 } else { n as u64 }
+    let mut p = 68usize
+    while p > 0 {
+      p -= 1
+      let d = (x % b as u64) as u8
+      out[p] = if d < 10u8 { d + 48u8 } else { d + 55u8 }
+      x = x / b as u64
+      if x == 0u64 { break }
+    }
+    if neg && p > 0 { p -= 1; out[p] = 45u8 }
+    return out[p..68usize]
+  }
+}
 ") }
   if (ultra & 272) != 0 { ir_push_str(out, pos, "
 fn __si_most_first(m: &StrMapI64) -> StrMapI64 {
@@ -17876,25 +17910,6 @@ fn __si_add(m: &mut StrMapI64, k: &[u8]) -> bool {
   if __si_find_index(m, k) >= 0 { return false }
   __si_set_bytes(m, k, 1)
   true
-}
-") }
-  if (ultra & 32) != 0 { ir_push_str(out, pos, "
-fn count_char(s: &[u8], t: u8) -> usize {
-  let mut n = 0usize
-  for i in 0usize..s.len { if s[i] == t { n += 1 } }
-  n
-}
-") }
-  if (ultra & 64) != 0 { ir_push_str(out, pos, "
-fn count_words(s: &[u8]) -> usize {
-  let mut n = 0usize
-  let mut w = false
-  for i in 0usize..s.len {
-    let b = s[i]
-    if b == 32u8 || (b >= 9u8 && b <= 13u8) { w = false }
-    else if !w { w = true; n += 1 }
-  }
-  n
 }
 ") }
   if (ultra & 8) != 0 { ir_push_str(out, pos, "
@@ -17941,7 +17956,7 @@ fn __sl_from(ls: &StrList, k: i64) -> StrList {
   out
 }
 ") }
-  if (ultra & 4207104) != 0 { ir_push_str(out, pos, "
+  if (ultra & 4208128) != 0 { ir_push_str(out, pos, "
 fn __su_ints(s: &[u8]) -> VecI64 {
   let mut out = __vi_new()
   let mut i = 0usize
@@ -17973,354 +17988,115 @@ fn __vi_bsearch(v: &VecI64, x: i64) -> i64 {
   }
   if lo < v.__vi_used && __vi_get(v, lo) == x { lo as i64 } else { -1i64 }
 }
-") }
-  if (ultra & 1024) != 0 { ir_push_str(out, pos, "
 fn zeros(n: i64) -> VecI64 {
   let mut v = __vi_new()
   for i in 0..n { __vi_push(&mut v, 0) }
   v
 }
 ") }
-  if (ultra & 32768) != 0 { ir_push_str(out, pos, "
-fn rev(s: &[u8]) -> &[u8] {
-  region r {
-    let out = alloc<u8>(s.len) in r
-    for i in 0usize..s.len { out[i] = s[s.len - 1usize - i] }
-    return out
+}
+
+fn emit_text_sources(emit_bits: i64, out: &mut [u8], pos: &mut [usize]) {
+  let t = "@06
+fn __freq_space(s: &[u8], p: usize, end: usize) -> usize {
+  let a = s[p]
+  if a < 128 { return if (a >= 9 && a <= 13) || (a >= 28 && a <= 32) { 1usize } else { 0usize } }
+  if end-p < 2 { return 0 }
+  let b = s[p+1]
+  if a == 194 && (b == 133 || b == 160) { return 2 }
+  if end-p < 3 { return 0 }
+  let c = s[p+2]
+  if (a == 225 && b == 154 && c == 128) ||
+     (a == 226 && b == 128 && ((c >= 128 && c <= 138) || c == 168 || c == 169 || c == 175)) ||
+     (a == 226 && b == 129 && c == 159) || (a == 227 && b == 128 && c == 128) { return 3 }
+  0
+}
+fn trim(s: &[u8]) -> &[u8] {
+  let mut lo = 0usize
+  let mut hi = s.len
+  while lo < hi {
+    let n = __freq_space(s,lo,hi)
+    if n == 0 { break }
+    lo += n
   }
+  while lo < hi {
+    var p = hi-1
+    while p > lo && hi-p < 3 && (s[p] & 192u8) == 128u8 { p -= 1 }
+    if __freq_space(s,p,hi) != hi-p { break }
+    hi = p
+  }
+  s[lo..hi]
 }
-") }
-  if (ultra & 262144) != 0 { ir_push_str(out, pos, "
-fn index_str(c: u8, s: str) -> i64 {
-  for i in 0usize..s.len { if str_byte(s, i) == c { return i as i64 } }
-  -1
-}
-") }
-  if (ultra & 8388608) != 0 { ir_push_str(out, pos, "
-fn int_base(s: &[u8], b: i64) -> i64 {
+@07
+fn parse_int(s: &[u8]) -> i64 {
   let mut i = 0usize
-  while i < s.len && s[i] <= 32u8 { i += 1 }
+  while i < s.len && (s[i] == 32u8 || s[i] == 9u8 || s[i] == 10u8 || s[i] == 13u8) { i += 1 }
   let neg = i < s.len && s[i] == 45u8
   if neg || (i < s.len && s[i] == 43u8) { i += 1 }
-  let mut v = 0u64
-  while i < s.len {
-    let c = s[i]
-    let d = if c >= 48u8 && c <= 57u8 { c - 48u8 }
-      else if c >= 65u8 && c <= 90u8 { c - 55u8 }
-      else if c >= 97u8 && c <= 122u8 { c - 87u8 }
-      else { 99u8 }
-    if (d as i64) >= b { break }
-    v = v * (b as u64) + (d as u64)
+  let mut v = 0i64
+  while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
+    v = v * 10i64 + (s[i] - 48u8) as i64
     i += 1
   }
-  if neg { (0u64 - v) as i64 } else { v as i64 }
+  if neg { -v } else { v }
 }
-fn to_base(n: i64, b: i64) -> &[u8] {
-  region r {
-    let out = alloc<u8>(68) in r
-    if b < 2 || b > 36 { return out[0usize..0usize] }
-    let neg = n < 0
-    let mut x = if neg { 0u64 - n as u64 } else { n as u64 }
-    let mut p = 68usize
-    while p > 0 {
-      p -= 1
-      let d = (x % b as u64) as u8
-      out[p] = if d < 10u8 { d + 48u8 } else { d + 55u8 }
-      x = x / b as u64
-      if x == 0u64 { break }
-    }
-    if neg && p > 0 { p -= 1; out[p] = 45u8 }
-    return out[p..68usize]
+@08
+fn eq_lit(s: &[u8], lit: str) -> bool {
+  if s.len != lit.len { return false }
+  let mut i = 0usize
+  for byte in lit {
+    if s[i] != byte { return false }
+    i += 1
   }
+  true
 }
-") }
-}
-
-fn text_source(bit: i64) -> str {
-  if bit == 40 { return "
-fn cli_arg_len(i:usize)->i64 {
-  if i>=cli_arg_count() as usize { return -1i64 }
-  let mut n=256usize
-  while true {
-    region r {
-      let buf=alloc<u8>(n) in r
-      let used=cli_arg_bytes(i,buf)
-      if used<n as i64 { return used }
-    }
-    if n>4611686018427387903usize { return -1i64 }
-    n*=2usize
+@09
+fn starts_with_lit(s: &[u8], lit: str) -> bool {
+  if s.len < lit.len { return false }
+  let mut i = 0usize
+  for byte in lit {
+    if s[i] != byte { return false }
+    i += 1
   }
-  -1i64
+  true
 }
-" }
-  // A single precondition covers all four bytes before the first store.
-  // Subtraction is guarded to avoid overflow at either end of a view.
-  if bit == 36 { return "
-fn load_le32(buf: &[u8], at: usize) -> u32
-  requires buf.len >= 4usize && at <= buf.len-4usize
-{
-  (buf[at] as u32) | ((buf[at+1usize] as u32) << 8u32) |
-  ((buf[at+2usize] as u32) << 16u32) | ((buf[at+3usize] as u32) << 24u32)
+@10
+fn last_dot(s: &[u8]) -> usize {
+  let mut dot = 0usize
+  for i in 0usize..s.len { if s[i] == 46u8 { dot = i } }
+  dot
 }
-" }
-  if bit == 37 { return "
-fn load_be32(buf: &[u8], at: usize) -> u32
-  requires buf.len >= 4usize && at <= buf.len-4usize
-{
-  ((buf[at] as u32) << 24u32) | ((buf[at+1usize] as u32) << 16u32) |
-  ((buf[at+2usize] as u32) << 8u32) | (buf[at+3usize] as u32)
+@12
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+  if a.len != b.len { return false }
+  for i in 0usize..a.len { if a[i] != b[i] { return false } }
+  true
 }
-" }
-  if bit == 38 { return "
-fn store_le32(buf: &mut [u8], at: usize, v: u32)
-  requires buf.len >= 4usize && at <= buf.len-4usize
-{
-  buf[at] = v as u8
-  buf[at+1usize] = (v>>8u32) as u8
-  buf[at+2usize] = (v>>16u32) as u8
-  buf[at+3usize] = (v>>24u32) as u8
+@13
+fn skip_ws(s: &[u8], start: usize) -> usize {
+  let mut p = start
+  while p < s.len && (s[p] == 32u8 || (s[p] >= 9u8 && s[p] <= 13u8)) { p += 1 }
+  p
 }
-" }
-  if bit == 39 { return "
-fn store_be32(buf: &mut [u8], at: usize, v: u32)
-  requires buf.len >= 4usize && at <= buf.len-4usize
-{
-  buf[at] = (v>>24u32) as u8
-  buf[at+1usize] = (v>>16u32) as u8
-  buf[at+2usize] = (v>>8u32) as u8
-  buf[at+3usize] = v as u8
+@14
+fn end_of(s: &[u8], start: usize, sep: u8) -> usize {
+  let mut p = start
+  while p < s.len && s[p] != sep { p += 1 }
+  p
 }
-" }
-  if bit == 29 { return "
-fn count_up(order: &mut [usize]) {
-  for i in 0usize..order.len { order[i] = i }
-}
-" }
-  if bit == 30 { return "
-fn sort_up(order: &mut [usize], keys: &[i64]) { __freq_order(order, keys, false) }
-" }
-  if bit == 31 { return "
-fn sort_down(order: &mut [usize], keys: &[i64]) { __freq_order(order, keys, true) }
-" }
-  if bit == 32 { return "
-fn sort_up_f64(order: &mut [usize], keys: &[f64]) { __freq_orderf(order, keys, false) }
-" }
-  if bit == 33 { return "
-fn sort_down_f64(order: &mut [usize], keys: &[f64]) { __freq_orderf(order, keys, true) }
-" }
-  // __freq_order
-  // Stable byte passes over the indices. Skip each byte that never varies.
-  if bit == 34 { return "
-fn __freq_order(order: &mut [usize], keys: &[i64], down: bool) {
-  let n = order.len
-  if n == 0 { return }
-  let first = keys[order[0]]
-  var prev = first
-  var changed = 0u64
-  var sorted = true
-  for i in 1usize..n {
-    let v = keys[order[i]]
-    if (if down { v > prev } else { v < prev }) { sorted = false }
-    changed = changed | ((first as u64) ^ (v as u64))
-    prev = v
-  }
-  if sorted { return }
-  if n < 48 {
-    for i in 1usize..n {
-      let item = order[i]
-      let key = keys[item]
-      var j = i
-      while j > 0 {
-        let other = keys[order[j-1]]
-        if (if down { other >= key } else { other <= key }) { break }
-        order[j] = order[j-1]
-        j -= 1
-      }
-      order[j] = item
-    }
-    return
-  }
-  region work {
-    let spare = alloc<usize>(n) in work
-    let bins = alloc<usize>(256) in work
-    let flip = if down { 9223372036854775807u64 } else { 9223372036854775808u64 }
-    var shift = 0usize
-    while changed != 0 {
-      if (changed & 255u64) != 0 {
-        for b in 0usize..256usize { bins[b] = 0usize }
-        for i in 0usize..n {
-          let b = ((((keys[order[i]] as u64) ^ flip) >> shift) & 255u64) as usize
-          bins[b] = bins[b]+1
-        }
-        var offset = 0usize
-        for b in 0usize..256usize {
-          let count = bins[b]
-          bins[b] = offset
-          offset += count
-        }
-        for i in 0usize..n {
-          let item = order[i]
-          let b = ((((keys[item] as u64) ^ flip) >> shift) & 255u64) as usize
-          let j = bins[b]
-          spare[j] = item
-          bins[b] = j + 1
-        }
-        for i in 0usize..n { order[i] = spare[i] }
-      }
-      changed = changed >> 8
-      shift += 8
-    }
-  }
-}
-" }
-  if bit == 35 { return "
-fn __freq_orderf(order: &mut [usize], keys: &[f64], down: bool) {
-  let n = order.len
-  for i in 0usize..n { assert(order[i] < keys.len) }
-  region work {
-    let spare = alloc<usize>(n) in work
-    var width = 1usize
-    while width < n {
-      var lo = 0usize
-      while lo < n {
-        let mid = if lo+width < n { lo+width } else { n }
-        let end = if mid+width < n { mid+width } else { n }
-        var a = lo
-        var b = mid
-        for k in lo..end {
-          var right = a == mid
-          if !right && b < end {
-            let x = keys[order[a]]
-            let y = keys[order[b]]
-            right = if down { y > x } else { y < x }
-          }
-          if right { spare[k] = order[b]; b += 1 }
-          else { spare[k] = order[a]; a += 1 }
-        }
-        lo = end
-      }
-      for i in 0usize..n { order[i] = spare[i] }
-      width *= 2
-    }
-  }
-}
-" }
-  if bit == 21 { return "
-struct StrBuf { __sb_used: usize, __sb_data: [u8] }
-fn __sb_new() -> StrBuf {
-  region store {
-    let data = alloc<u8>(64) in store
-    return StrBuf(0usize, data)
-  }
-}
-fn __sb_len(b: &StrBuf) -> usize { b.__sb_used as usize }
-fn __sb_clear(b: &mut StrBuf) { b.__sb_used = 0usize }
-fn __sb_room(b: &mut StrBuf, add: usize) {
-  let n = b.__sb_used
-  let data = b.__sb_data
-  if add <= data.len-n { return }
-  assert(add <= 9223372036854775700usize - n)
-  let size = n+add
-  var cap = data.len
-  while cap < size {
-    if cap > 4611686018427387850usize { cap = size }
-    else { cap *= 2 }
-  }
-  region growth {
-    let next = alloc<u8>(cap) in growth
-    for i in 0usize..n { next[i] = data[i] }
-    b.__sb_data = next
-  }
-}
-fn __sb_push_byte(b: &mut StrBuf, value: u8) {
-  assert((value as u64) <= 255u64)
-  let n = b.__sb_used
-  if n == b.__sb_data.len { __sb_room(b,1usize) }
-  let data = b.__sb_data
-  data[n] = value
-  b.__sb_used = n+1
-}
-fn __sb_push_str(b: &mut StrBuf, s: str) {
-  __sb_room(b,s.len)
-  let n = b.__sb_used
-  let data = b.__sb_data
-  for i in 0usize..s.len { data[n+i] = s[i] }
-  b.__sb_used = n+s.len
-}
-fn __sb_push_slice(b: &mut StrBuf, s: &[u8]) {
-  __sb_room(b,s.len)
-  let n = b.__sb_used
-  let data = b.__sb_data
-  for i in 0usize..s.len { data[n+i] = s[i] }
-  b.__sb_used = n+s.len
-}
-fn __sb_as_bytes(b: &StrBuf) -> &[u8] {
-  let n = b.__sb_used
-  let data = b.__sb_data
-  region snapshot {
-    let copy = alloc<u8>(n) in snapshot
-    for i in 0usize..n { copy[i] = data[i] }
-    return copy
-  }
-}
-fn __sb_write_stdout(b: &StrBuf) -> i64 {
-  let data = b.__sb_data
-  let n = b.__sb_used
-  return __sb_output(data[0..n])
-}
-fn __sb_text(s: str) -> &[u8] {
-  region snapshot {
-    let copy = alloc<u8>(s.len) in snapshot
-    for i in 0usize..s.len { copy[i] = s[i] }
-    return copy
-  }
-}
-
-fn __sb_push_u64(b: &mut StrBuf, value: u64) {
-  var number = value
-  let digits = [0u8;20]
-  var n = 20usize
-  while true {
-    n -= 1
-    digits[n] = (48u64 + number%10u64) as u8
-    number /= 10u64
-    if number == 0 { break }
-  }
-  __sb_push_slice(b, digits[n..20])
-}
-fn __sb_push_i64(b: &mut StrBuf, value: i64) {
-  if value < 0 {
-    __sb_push_byte(b,45u8)
-    __sb_push_u64(b,0u64-(value as u64))
-  } else { __sb_push_u64(b,value as u64) }
-}
-fn __sb_write_fmt(b: &mut StrBuf, value: i64) { __sb_push_i64(b,value) }
-" }
-  if bit == 22 { return "
-fn cmp_bytes(a: &[u8], b: &[u8]) -> i64 {
-  let n = if a.len < b.len { a.len } else { b.len }
-  for i in 0usize..n {
-    let ai = a[i]; let bi = b[i]; if ai != bi { return (ai as i64) - (bi as i64) }
-  }
-  (a.len as i64) - (b.len as i64)
-}
-" }
-  if bit == 15 { return "
+@15
 fn word_counts(data: &[u8], limit: i64) -> &[i64] {
   __freq_reduce(data, [0i64;0], 0, limit)
 }
-" }
-  if bit == 16 { return "
+@16
 fn line_counts(data: &[u8], limit: i64) -> &[i64] {
   __freq_reduce(data, [0i64;0], 1, limit)
 }
-" }
-  if bit == 17 { return "
+@17
 fn group_sum(data: &[u8], spans: &[i64], limit: i64) -> &[i64] {
   __freq_reduce(data, spans, 2, limit)
 }
-" }
-  if bit == 18 { return "
+@18
 fn parse_float(raw: &[u8]) -> f64 {
   let mut lo = 0usize
   let mut hi = raw.len
@@ -18330,28 +18106,7 @@ fn parse_float(raw: &[u8]) -> f64 {
   assert(value == value)
   value
 }
-" }
-  // A binary64 midpoint terminates by the 1075th decimal place. Keep
-  // 1080 and a sticky bit. Limb 34 is the whole part and 35 the first
-  // fractional limb. A base of 10^9 lets each step move 29 bits safely.
-  // Normalize toward one, collect the significand down to the subnormal
-  // spacing and round ties to even. The hidden one supplies the low
-  // exponent bit, even at the normal/subnormal boundary.
-  // Read up to 19 leading digits. If the input is longer, the two
-  // adjacent prefixes bound it. Accept only if both round alike.
-  // 24 rows cover decimal powers q from -342 to 308. With b = 28*j-342
-  // and k(t) = floor(log2(10^t)), each pair is the high and low words
-  // of floor(10^b * 2^(127-k(b))). The shift (217706*t)>>16 agrees with
-  // k(t) at every integer here. The remaining power of five fits in u64.
-  //
-  // For B=2^64 and x=sig<<z, p=5^(q-b)*2^(63-k(q)+k(b)+q-b),
-  // H=x*p*(top+(bottom+fraction)/B)/B^2 is the magnitude in units
-  // of 2^(k(q)+2-z). The coarse h drops less than three of these units.
-  // Near halfway, recover the carries into h and a second word mid.
-  // In that word the discarded terms are two fractional products,
-  // c*bottom/B^2 and x*p*fraction/B^2, together strictly below four.
-  // A possible carry into a tie or an exact tie uses the slow path.
-  if bit == 19 { return "
+@19
 fn __num_slow(s: &[u8], first: usize, stop: usize, order: i64) -> f64 {
   region mem {
     let a = alloc<i64>(155) in mem
@@ -18605,12 +18360,257 @@ fn __num_decimal(s: &[u8]) -> f64 {
   }
   if neg { -value } else { value }
 }
-" }
-  // __num_fixed
-  // Round the scaled magnitude once, with half cents away from zero.
-  // For results beyond a signed word, convert exact binary chunks into
-  // decimal limbs before placing the point. A rounded zero has no sign.
-  if bit == 62 { return "
+@21
+struct StrBuf { __sb_used: usize, __sb_data: [u8] }
+fn __sb_new() -> StrBuf {
+  region store {
+    let data = alloc<u8>(64) in store
+    return StrBuf(0usize, data)
+  }
+}
+fn __sb_len(b: &StrBuf) -> usize { b.__sb_used as usize }
+fn __sb_clear(b: &mut StrBuf) { b.__sb_used = 0usize }
+fn __sb_room(b: &mut StrBuf, add: usize) {
+  let n = b.__sb_used
+  let data = b.__sb_data
+  if add <= data.len-n { return }
+  assert(add <= 9223372036854775700usize - n)
+  let size = n+add
+  var cap = data.len
+  while cap < size {
+    if cap > 4611686018427387850usize { cap = size }
+    else { cap *= 2 }
+  }
+  region growth {
+    let next = alloc<u8>(cap) in growth
+    for i in 0usize..n { next[i] = data[i] }
+    b.__sb_data = next
+  }
+}
+fn __sb_push_byte(b: &mut StrBuf, value: u8) {
+  assert((value as u64) <= 255u64)
+  let n = b.__sb_used
+  if n == b.__sb_data.len { __sb_room(b,1usize) }
+  let data = b.__sb_data
+  data[n] = value
+  b.__sb_used = n+1
+}
+fn __sb_push_str(b: &mut StrBuf, s: str) {
+  __sb_room(b,s.len)
+  let n = b.__sb_used
+  let data = b.__sb_data
+  for i in 0usize..s.len { data[n+i] = s[i] }
+  b.__sb_used = n+s.len
+}
+fn __sb_push_slice(b: &mut StrBuf, s: &[u8]) {
+  __sb_room(b,s.len)
+  let n = b.__sb_used
+  let data = b.__sb_data
+  for i in 0usize..s.len { data[n+i] = s[i] }
+  b.__sb_used = n+s.len
+}
+fn __sb_as_bytes(b: &StrBuf) -> &[u8] {
+  let n = b.__sb_used
+  let data = b.__sb_data
+  region snapshot {
+    let copy = alloc<u8>(n) in snapshot
+    for i in 0usize..n { copy[i] = data[i] }
+    return copy
+  }
+}
+fn __sb_write_stdout(b: &StrBuf) -> i64 {
+  let data = b.__sb_data
+  let n = b.__sb_used
+  return __sb_output(data[0..n])
+}
+fn __sb_text(s: str) -> &[u8] {
+  region snapshot {
+    let copy = alloc<u8>(s.len) in snapshot
+    for i in 0usize..s.len { copy[i] = s[i] }
+    return copy
+  }
+}
+
+fn __sb_push_u64(b: &mut StrBuf, value: u64) {
+  var number = value
+  let digits = [0u8;20]
+  var n = 20usize
+  while true {
+    n -= 1
+    digits[n] = (48u64 + number%10u64) as u8
+    number /= 10u64
+    if number == 0 { break }
+  }
+  __sb_push_slice(b, digits[n..20])
+}
+fn __sb_push_i64(b: &mut StrBuf, value: i64) {
+  if value < 0 {
+    __sb_push_byte(b,45u8)
+    __sb_push_u64(b,0u64-(value as u64))
+  } else { __sb_push_u64(b,value as u64) }
+}
+fn __sb_write_fmt(b: &mut StrBuf, value: i64) { __sb_push_i64(b,value) }
+@22
+fn cmp_bytes(a: &[u8], b: &[u8]) -> i64 {
+  let n = if a.len < b.len { a.len } else { b.len }
+  for i in 0usize..n {
+    let ai = a[i]; let bi = b[i]; if ai != bi { return (ai as i64) - (bi as i64) }
+  }
+  (a.len as i64) - (b.len as i64)
+}
+@29
+fn count_up(order: &mut [usize]) {
+  for i in 0usize..order.len { order[i] = i }
+}
+@30
+fn sort_up(order: &mut [usize], keys: &[i64]) { __freq_order(order, keys, false) }
+@31
+fn sort_down(order: &mut [usize], keys: &[i64]) { __freq_order(order, keys, true) }
+@32
+fn sort_up_f64(order: &mut [usize], keys: &[f64]) { __freq_orderf(order, keys, false) }
+@33
+fn sort_down_f64(order: &mut [usize], keys: &[f64]) { __freq_orderf(order, keys, true) }
+@34
+fn __freq_order(order: &mut [usize], keys: &[i64], down: bool) {
+  let n = order.len
+  if n == 0 { return }
+  let first = keys[order[0]]
+  var prev = first
+  var changed = 0u64
+  var sorted = true
+  for i in 1usize..n {
+    let v = keys[order[i]]
+    if (if down { v > prev } else { v < prev }) { sorted = false }
+    changed = changed | ((first as u64) ^ (v as u64))
+    prev = v
+  }
+  if sorted { return }
+  if n < 48 {
+    for i in 1usize..n {
+      let item = order[i]
+      let key = keys[item]
+      var j = i
+      while j > 0 {
+        let other = keys[order[j-1]]
+        if (if down { other >= key } else { other <= key }) { break }
+        order[j] = order[j-1]
+        j -= 1
+      }
+      order[j] = item
+    }
+    return
+  }
+  region work {
+    let spare = alloc<usize>(n) in work
+    let bins = alloc<usize>(256) in work
+    let flip = if down { 9223372036854775807u64 } else { 9223372036854775808u64 }
+    var shift = 0usize
+    while changed != 0 {
+      if (changed & 255u64) != 0 {
+        for b in 0usize..256usize { bins[b] = 0usize }
+        for i in 0usize..n {
+          let b = ((((keys[order[i]] as u64) ^ flip) >> shift) & 255u64) as usize
+          bins[b] = bins[b]+1
+        }
+        var offset = 0usize
+        for b in 0usize..256usize {
+          let count = bins[b]
+          bins[b] = offset
+          offset += count
+        }
+        for i in 0usize..n {
+          let item = order[i]
+          let b = ((((keys[item] as u64) ^ flip) >> shift) & 255u64) as usize
+          let j = bins[b]
+          spare[j] = item
+          bins[b] = j + 1
+        }
+        for i in 0usize..n { order[i] = spare[i] }
+      }
+      changed = changed >> 8
+      shift += 8
+    }
+  }
+}
+@35
+fn __freq_orderf(order: &mut [usize], keys: &[f64], down: bool) {
+  let n = order.len
+  for i in 0usize..n { assert(order[i] < keys.len) }
+  region work {
+    let spare = alloc<usize>(n) in work
+    var width = 1usize
+    while width < n {
+      var lo = 0usize
+      while lo < n {
+        let mid = if lo+width < n { lo+width } else { n }
+        let end = if mid+width < n { mid+width } else { n }
+        var a = lo
+        var b = mid
+        for k in lo..end {
+          var right = a == mid
+          if !right && b < end {
+            let x = keys[order[a]]
+            let y = keys[order[b]]
+            right = if down { y > x } else { y < x }
+          }
+          if right { spare[k] = order[b]; b += 1 }
+          else { spare[k] = order[a]; a += 1 }
+        }
+        lo = end
+      }
+      for i in 0usize..n { order[i] = spare[i] }
+      width *= 2
+    }
+  }
+}
+@36
+fn load_le32(buf: &[u8], at: usize) -> u32
+  requires buf.len >= 4usize && at <= buf.len-4usize
+{
+  (buf[at] as u32) | ((buf[at+1usize] as u32) << 8u32) |
+  ((buf[at+2usize] as u32) << 16u32) | ((buf[at+3usize] as u32) << 24u32)
+}
+@37
+fn load_be32(buf: &[u8], at: usize) -> u32
+  requires buf.len >= 4usize && at <= buf.len-4usize
+{
+  ((buf[at] as u32) << 24u32) | ((buf[at+1usize] as u32) << 16u32) |
+  ((buf[at+2usize] as u32) << 8u32) | (buf[at+3usize] as u32)
+}
+@38
+fn store_le32(buf: &mut [u8], at: usize, v: u32)
+  requires buf.len >= 4usize && at <= buf.len-4usize
+{
+  buf[at] = v as u8
+  buf[at+1usize] = (v>>8u32) as u8
+  buf[at+2usize] = (v>>16u32) as u8
+  buf[at+3usize] = (v>>24u32) as u8
+}
+@39
+fn store_be32(buf: &mut [u8], at: usize, v: u32)
+  requires buf.len >= 4usize && at <= buf.len-4usize
+{
+  buf[at] = (v>>24u32) as u8
+  buf[at+1usize] = (v>>16u32) as u8
+  buf[at+2usize] = (v>>8u32) as u8
+  buf[at+3usize] = v as u8
+}
+@40
+fn cli_arg_len(i:usize)->i64 {
+  if i>=cli_arg_count() as usize { return -1i64 }
+  let mut n=256usize
+  while true {
+    region r {
+      let buf=alloc<u8>(n) in r
+      let used=cli_arg_bytes(i,buf)
+      if used<n as i64 { return used }
+    }
+    if n>4611686018427387903usize { return -1i64 }
+    n*=2usize
+  }
+  -1i64
+}
+@42
 fn __num_fixed(x: f64, places: usize) -> &[u8] {
   assert(places <= 9)
   let mut scale = 1.0
@@ -18673,30 +18673,7 @@ fn __num_fixed(x: f64, places: usize) -> &[u8] {
     return out[p..320]
   }
 }
-" }
-  // __freq_step
-  // A positive step extends a UTF-8 word. A negative step skips a separator.
-  // __freq_start
-  // A narrow range stores start and end as two unsigned halves. A wide
-  // input keeps the full start in cell zero and end in the fourth cell.
-  // __freq_worse
-  // A worse row goes nearer the root of the heap.
-  // __freq_reduce
-  // For counts in up to 31 bits of input, pair an offset and a count
-  // with a single comparison key. Signed sums and large inputs retain
-  // full-width totals. A zero second cell marks an empty slot.
-  // Each high bit flags a non-ASCII or control byte. A borrow may
-  // flag a subsequent byte, but the first flag is always exact.
-  // Seven raw bytes and a three-bit length are an exact key.
-  // A longer key always receives a full comparison after a hit.
-  // Adding one reserves the empty marker even at a zero sum.
-  // Estimate the next table from the fraction of input already read.
-  // Limit speculation on files whose vocabulary changes midway.
-  // Repetitive text accumulates vocabulary more slowly over time.
-  // Avoid nearly doubling the projection at a power-of-two boundary.
-  // The root changes only on admission. Most candidates can be
-  // excluded by count or first byte without a full key comparison.
-  if bit == 63 { return "
+@43
 fn __freq_step(s: &[u8], pos: usize, b: u8) -> i64 {
   if b < 128 {
     if (b >= 9 && b <= 13) || (b >= 28 && b <= 32) { return -1 }
@@ -19027,104 +19004,18 @@ fn __freq_reduce(data: &[u8], spans: &[i64], mode: i64, limit: i64) -> &[i64] {
     return out
   }
 }
-" }
-  if bit == 13 { return "
-fn skip_ws(s: &[u8], start: usize) -> usize {
-  let mut p = start
-  while p < s.len && (s[p] == 32u8 || (s[p] >= 9u8 && s[p] <= 13u8)) { p += 1 }
-  p
-}
-" }
-  if bit == 14 { return "
-fn end_of(s: &[u8], start: usize, sep: u8) -> usize {
-  let mut p = start
-  while p < s.len && s[p] != sep { p += 1 }
-  p
-}
-" }
-  if bit == 12 { return "
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-  if a.len != b.len { return false }
-  for i in 0usize..a.len { if a[i] != b[i] { return false } }
-  true
-}
-" }
-  if bit == 6 { return "
-fn __freq_space(s: &[u8], p: usize, end: usize) -> usize {
-  let a = s[p]
-  if a < 128 { return if (a >= 9 && a <= 13) || (a >= 28 && a <= 32) { 1usize } else { 0usize } }
-  if end-p < 2 { return 0 }
-  let b = s[p+1]
-  if a == 194 && (b == 133 || b == 160) { return 2 }
-  if end-p < 3 { return 0 }
-  let c = s[p+2]
-  if (a == 225 && b == 154 && c == 128) ||
-     (a == 226 && b == 128 && ((c >= 128 && c <= 138) || c == 168 || c == 169 || c == 175)) ||
-     (a == 226 && b == 129 && c == 159) || (a == 227 && b == 128 && c == 128) { return 3 }
-  0
-}
-fn trim(s: &[u8]) -> &[u8] {
-  let mut lo = 0usize
-  let mut hi = s.len
-  while lo < hi {
-    let n = __freq_space(s,lo,hi)
-    if n == 0 { break }
-    lo += n
-  }
-  while lo < hi {
-    var p = hi-1
-    while p > lo && hi-p < 3 && (s[p] & 192u8) == 128u8 { p -= 1 }
-    if __freq_space(s,p,hi) != hi-p { break }
-    hi = p
-  }
-  s[lo..hi]
-}
-" }
-  if bit == 7 { return "
-fn parse_int(s: &[u8]) -> i64 {
-  let mut i = 0usize
-  while i < s.len && (s[i] == 32u8 || s[i] == 9u8 || s[i] == 10u8 || s[i] == 13u8) { i += 1 }
-  let neg = i < s.len && s[i] == 45u8
-  if neg || (i < s.len && s[i] == 43u8) { i += 1 }
-  let mut v = 0i64
-  while i < s.len && s[i] >= 48u8 && s[i] <= 57u8 {
-    v = v * 10i64 + (s[i] - 48u8) as i64
-    i += 1
-  }
-  if neg { -v } else { v }
-}
-" }
-  if bit == 8 { return "
-fn eq_lit(s: &[u8], lit: str) -> bool {
-  if s.len != lit.len { return false }
-  let mut i = 0usize
-  for byte in lit {
-    if s[i] != byte { return false }
-    i += 1
-  }
-  true
-}
-" }
-  if bit == 9 { return "
-fn starts_with_lit(s: &[u8], lit: str) -> bool {
-  if s.len < lit.len { return false }
-  let mut i = 0usize
-  for byte in lit {
-    if s[i] != byte { return false }
-    i += 1
-  }
-  true
-}
-" }
-  "
-fn last_dot(s: &[u8]) -> usize {
-  let mut dot = 0usize
-  for i in 0usize..s.len { if s[i] == 46u8 { dot = i } }
-  dot
-}
 "
+  let mut p = 0usize
+  while p + 3 < t.len {
+    let bit = (str_byte(t, p + 1) as i64 - 48) * 10 + (str_byte(t, p + 2) as i64 - 48)
+    let mut e = p + 3
+    while e < t.len && str_byte(t, e) != 64u8 { e += 1 }
+    if (emit_bits & (1 << bit)) != 0 {
+      for i in (p + 3)..e { ir_push_u8(out, pos, str_byte(t, i)) }
+    }
+    p = e
+  }
 }
-
 pub fn compile_pipeline(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: &mut [u8], ir_cap: usize, run_vm_flag: i64) -> i64 {
   compile_options(input, src_len, out_stats, ir_out, ir_cap, run_vm_flag, false, false)
 }
@@ -19149,6 +19040,16 @@ fn reject_code(stats: &mut [i64], code: i64, site: i64) -> i64 {
 fn reject_span(stats: &mut [i64], code: i64, start: usize, len: usize) -> i64 {
   if stats.len >= 14 { stats[10] = start as i64; stats[11] = len as i64 }
   reject_code(stats, code, start as i64 + 1)
+}
+
+#inline(never)
+fn count_holes(src: &[u8], start: usize, end: usize) -> i64 {
+  let mut holes: i64 = 0
+  let mut p = start
+  while p + 1usize < end {
+    if src[p] == 123u8 && src[p + 1usize] == 125u8 { holes += 1; p += 2usize } else { p += 1usize }
+  }
+  holes
 }
 
 fn compile_options(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: &mut [u8], ir_cap: usize, run_vm_flag: i64, inline_print: bool, pair_trig: bool) -> i64 {
@@ -19303,11 +19204,9 @@ fn compile_options(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: 
         }
       }
       if (ultra & 16777212) != 0 { ultra_source(ultra, joined, used) }
-      if counts { ir_push_str(joined, used, text_source(63)) }
-      if fixed_format { ir_push_str(joined, used, text_source(62)) }
-      for bit in 6..42 {
-        if (emit_bits & (1 << bit)) != 0 { ir_push_str(joined, used, text_source(bit)) }
-      }
+      if fixed_format { emit_bits = emit_bits | 4398046511104 }
+      if counts { emit_bits = emit_bits | 8796093022208 }
+      if emit_bits != 0 { emit_text_sources(emit_bits, joined, used) }
       if used[0] > joined.len { return reject_code(out_stats, 9, -1) }
       let first = lex_at(joined, used[0], tok_kind, tok_start, tok_len, tok_val, lex_cap, src_len, 0, false)
       if first < 0 || first as usize + ntok >= lex_cap { return reject_code(out_stats, 9, -1) }
@@ -19331,7 +19230,7 @@ fn compile_options(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: 
             joined[at] = ('0' as u8)
           }
           if buffers && width == 8 {
-            let slot = lookup_word(joined,at,8,"021 0_sb_new|023 0_vu_new|024 0_vi_new|025 0_sl_new|026 0_sm_new|027 0_si_new|")
+            let slot = lookup_any(joined,at,8,"021 0_sb_new|023 0_vu_new|024 0_vi_new|025 0_sl_new|026 0_sm_new|027 0_si_new|")
             if slot > 0 && starts[slot as usize] == 0 { starts[slot as usize] = tok_start[i] as i64 }
           }
           if (ultra & 65536) != 0 && fmt_u == 0 && width == 8 && token_is(joined, tok_start, tok_len, i, "0_su_fmt") { fmt_u = tok_start[i] as i64 + 1 }
@@ -19782,7 +19681,7 @@ fn compile_options(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: 
           while rargs {
             let pa = state[0] as usize
             if tok_kind[pa] == 52 || tok_kind[pa] == 62 { state[2] = 4; state[7] = 61; break }
-            if tok_kind[pa] != 2 || token_is(src, tok_start, tok_len, pa, "tensor") || token_is(src, tok_start, tok_len, pa, "reduce") { state[2] = 3; break }
+            if tok_kind[pa] != 2 || lookup_any(src, tok_start[pa], tok_len[pa], "001 tensor|001 reduce|") != 0 { state[2] = 3; break }
             if param_cnt >= param_ns.len || argc >= 512 { state[2] = 9; break }
             let begin = fn_pstart[fn_cnt] as usize
             let prev = lookup_sym(src, &param_ns[begin..param_cnt], &param_nl[begin..param_cnt], param_cnt - begin, tok_start[pa] as i64, tok_len[pa] as i64)
@@ -19986,38 +19885,49 @@ fn compile_options(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: 
            ((bi == 4 || bi == 5 || bi == 7 || bi == 8) &&
            call_builtin(src, fn_ns, fn_nl, fn_cnt, ast_a[i], ast_b[i]) == 123)) {
           if bi != 6 { meta[15] = 2 }
-          if bi == 6 || (bi != 4 && ast_d[i] == 1) {
-            // Split a single print literal into ordinary checked print arguments.
-            // A brace replaces the quote on that end of each raw string span. The
-            // first fragment also records that no spaces belong between arguments.
+          if bi == 6 || (bi != 4 && ast_d[i] >= 1) {
+            // Split a print literal with {expr} or positional {} into checked print arguments.
             let text = arg_pool[ast_c[i] as usize] as usize
             if ast_kind[text] != 9 { continue }
+            let positional = bi != 6 && ast_d[i] > 1
             let mut left = ast_a[text] as usize
             let end = left + ast_b[text] as usize - 1usize
+            if positional && count_holes(src, left + 1usize, end) != ast_d[i] - 1 { continue }
+            let mut next_pos: usize = 1
             let mut p = left + 1usize
             let mut out: usize = 0
             while p < end {
               if src[p] != 123u8 { p += 1; continue }
-              let mut name = p + 1usize
-              while name < end && is_space(src[name]) { name += 1 }
-              let lead = src[name]
-              if !is_alnum(lead) && lead != 40u8 && lead != 45u8 { p += 1; continue }
-              if ntok + 2 >= lex_cap { return reject_code(out_stats, 9, name as i64) }
-              // Reuse free tokens beyond EOF. Calls inside a field append their
-              // own arguments, so collect the outer print arguments separately.
-              let count = lex_at(src, end, tok_kind, tok_start, tok_len, tok_val, lex_cap, name, ntok + 1, true)
-              let stop = if count < 0 { tok_start[0] } else { tok_start[count as usize] }
-              state[0] = (ntok + 1) as i64
-              let value = if count <= state[0] || stop == end { -1 } else {
-                parse_expr(tok_kind, tok_start, tok_len, tok_val, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, state, 1)
+              let mut stop: usize = 0
+              let mut value: i64 = -1
+              let mut precision = false
+              if positional {
+                if p + 1usize >= end || src[p + 1usize] != 125u8 { p += 1; continue }
+                stop = p + 1usize
+                value = arg_pool[ast_c[i] as usize + next_pos]
+                next_pos += 1
+              } else {
+                let mut name = p + 1usize
+                while name < end && is_space(src[name]) { name += 1 }
+                let lead = src[name]
+                if !is_alnum(lead) && lead != 40u8 && lead != 45u8 { p += 1; continue }
+                if ntok + 2 >= lex_cap { return reject_code(out_stats, 9, name as i64) }
+                // Reuse free tokens beyond EOF. Calls inside a field append their
+                // own arguments, so collect the outer print arguments separately.
+                let count = lex_at(src, end, tok_kind, tok_start, tok_len, tok_val, lex_cap, name, ntok + 1, true)
+                stop = if count < 0 { tok_start[0] } else { tok_start[count as usize] }
+                state[0] = (ntok + 1) as i64
+                value = if count <= state[0] || stop == end { -1 } else {
+                  parse_expr(tok_kind, tok_start, tok_len, tok_val, ast_kind, ast_a, ast_b, ast_c, ast_d, arg_pool, state, 1)
+                }
+                precision = fixed_name > 0 && value >= 0 && count == state[0]+3 && cur_tok(tok_kind, state) == 67 &&
+                          tok_start[state[0] as usize]+3 == stop && src[stop-2] == 46 && is_digit(src[stop-1])
+                if value < 0 || state[2] != 0 || (state[0] != count && !precision) || tok_val[count as usize] != 0 {
+                  let reason = if count == -9 || state[2] == 9 { 9 } else { 55 }
+                  return reject_span(out_stats, reason, p, stop - p + (if stop < end { 1usize } else { 0usize }))
+                }
+                state[0] = ntok as i64
               }
-              let precision = fixed_name > 0 && value >= 0 && count == state[0]+3 && cur_tok(tok_kind, state) == 67 &&
-                        tok_start[state[0] as usize]+3 == stop && src[stop-2] == 46 && is_digit(src[stop-1])
-              if value < 0 || state[2] != 0 || (state[0] != count && !precision) || tok_val[count as usize] != 0 {
-                let reason = if count == -9 || state[2] == 9 { 9 } else { 55 }
-                return reject_span(out_stats, reason, p, stop - p + (if stop < end { 1usize } else { 0usize }))
-              }
-              state[0] = ntok as i64
               if out == 0 {
                 ast_b[text] = (p - left + 1usize) as i64
                 ast_d[text] = if bi == 6 { 0 } else { 1 }
@@ -20130,7 +20040,8 @@ fn compile_options(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: 
             }
           }
         }
-        if found < 0 || (span_eq_lit(src,at,size,"room") || span_eq_lit(src,at,size,"text") || span_eq_lit(src,at,size,"new")) {
+        if found < 0 || lookup_any(src,at,size,"001 room|001 text|001 new|") != 0 {
+          if ast_kind[i] == 30 && lookup_any(src,at,size,"001 fill|001 copy_from|") != 0 { continue }
           return reject_span(out_stats,26,at,size)
         }
         let f = found as usize
@@ -20224,6 +20135,39 @@ fn compile_options(input: &[u8], src_len: usize, out_stats: &mut [i64], ir_out: 
         if ast_kind[i] == 5 {
           let at = ast_a[i] as usize
           let len = ast_b[i] as usize
+          if ast_d[i] < 0 {
+            let rec = record_type(src, meta, at, len)
+            if rec == 0 || (private_record(meta, rec) && at < src_len) { return reject_span(out_stats, 28, at, len) }
+            let n_init = -1 - ast_d[i]
+            let fields = meta[rec as usize + 2]
+            if n_init != fields {
+              if out_stats.len >= 14 { out_stats[12] = fields; out_stats[13] = n_init }
+              return reject_span(out_stats, 7, at, len)
+            }
+            let dst = state[3] as usize
+            let nf = fields as usize
+            if dst + nf >= arg_pool.len { return reject_code(out_stats, 9, -1) }
+            for fi in 0usize..nf { arg_pool[dst + fi] = -1 }
+            let mut r = ast_c[i] as usize
+            for _ki in 0usize..nf {
+              let fp = arg_pool[r] as usize
+              let fs = tok_start[fp]; let fl = tok_len[fp]
+              let mut fo = rec as usize + 3usize
+              let mut slot = nf
+              for fi in 0usize..nf {
+                if span_eq_span(src, fs, fl, meta[fo] as usize, meta[fo + 1usize] as usize) { slot = fi; break }
+                fo += 3usize
+              }
+              if slot == nf || arg_pool[dst + slot] >= 0 {
+                return reject_span(out_stats, if slot == nf { 26 } else { 10 }, fs, fl)
+              }
+              arg_pool[dst + slot] = arg_pool[r + 1usize]
+              r += 2usize
+            }
+            state[3] = (dst + nf) as i64
+            ast_kind[i] = 13; ast_a[i] = dst as i64; ast_b[i] = fields; ast_c[i] = rec; ast_d[i] = 0
+            continue
+          }
           if run_vm_flag == 1 && (meta[573] & (2065 | 1048576)) != 0 && (len == 14 || len == 9 || len == 10) && record_type(src, meta, at, len) == 0 &&
              call_builtin(src, fn_ns, fn_nl, fn_cnt, ast_a[i], ast_b[i]) >= 124 {
             return reject_code(out_stats, 57, ast_a[i] + 1)
@@ -21067,18 +21011,21 @@ pub fn nearby_builtin(src: &[u8], at: usize, n: usize, result: &mut [u8]) -> i64
     let pair = alloc<u8>(193) in spelling
     for j in 0..n { pair[j] = src[at + j] }
     let mut found: usize = 0
-    for width in (n - 1)..(n + 2) {
-      let names = builtin_names(width)
-      let mut base: usize = 0
-      while base + width + 5 <= names.len {
-        for j in 0..width { pair[n + j] = str_byte(names, base + 4 + j) }
+    let names = all_builtins()
+    let mut p = 0usize
+    while p < names.len {
+      let mut e = p + 4
+      while str_byte(names, e) != 124u8 { e += 1 }
+      let width = e - p - 4
+      if width + 1 >= n && width <= n + 1 {
+        for j in 0..width { pair[n + j] = str_byte(names, p + 4 + j) }
         if near_name(pair, 0, n, n, width) {
           if found != 0 { return -1 }
           for j in 0..width { result[at + j] = pair[n + j] }
           found = width
         }
-        base += width + 5
       }
+      p = e + 1
     }
     found as i64
   }
@@ -21364,8 +21311,9 @@ fn escape_json(msg: &mut [u8], p: &mut [usize], candidate: &[u8], begin: usize, 
     if b == 10u8 { ir_push_str(msg, p, "\\n") }
     else if b < 32u8 {
       ir_push_str(msg, p, "\\u00")
-      ir_push_u8(msg, p, str_byte("0123456789abcdef", (b as usize)/16))
-      ir_push_u8(msg, p, str_byte("0123456789abcdef", (b as usize)%16))
+      let hex = "0123456789abcdef"
+      ir_push_u8(msg, p, str_byte(hex, (b as usize) >> 4))
+      ir_push_u8(msg, p, str_byte(hex, (b as usize) & 15))
     } else {
       if b == 34u8 || b == 92u8 { ir_push_u8(msg, p, 92u8) }
       ir_push_u8(msg, p, b)

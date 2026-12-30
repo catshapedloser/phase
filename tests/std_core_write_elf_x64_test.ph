@@ -305,6 +305,56 @@ fn main() -> i32 {
     fail_cnt += 1i32
   }
 
+  // Float <-> int casts must emit SSE2 cvttsd2si / cvtsi2sd (not copy raw bits).
+  let m_cast: str = "mir_module \"m\" {\n  fn main() -> i32\n  {\n    bb0:\n      %0: f64 = const float 42.75\n      %1: i64 = cast %0\n      %2: f64 = cast %1\n      %3: i32 = cast %2\n      return %3\n  }\n}\n"
+  let n_cast: usize = str_to_buf(in_buf.as_flat_mut(), m_cast)
+  let e_cast: i64 = compile_mir_to_elf_x64(&in_buf[0usize..n_cast], out_elf.as_flat_mut(), out_err.as_flat_mut())
+  let mut saw_cvtt: bool = false
+  let mut saw_cvti: bool = false
+  if check_elf64_header(out_elf.as_flat(), e_cast) && e_cast >= 6i64 {
+    let mut bi: usize = 0usize
+    while bi + 5usize <= (e_cast as usize) {
+      if out_elf[bi] == 0xf2u8 && out_elf[bi + 1usize] == 0x48u8 && out_elf[bi + 2usize] == 0x0fu8 && out_elf[bi + 3usize] == 0x2cu8 && out_elf[bi + 4usize] == 0xc0u8 { saw_cvtt = true }
+      if out_elf[bi] == 0xf2u8 && out_elf[bi + 1usize] == 0x48u8 && out_elf[bi + 2usize] == 0x0fu8 && out_elf[bi + 3usize] == 0x2au8 && out_elf[bi + 4usize] == 0xc0u8 { saw_cvti = true }
+      bi += 1usize
+    }
+  }
+  if saw_cvtt && saw_cvti { ok_cnt += 1i32 } else { eprintln("FAIL float_int_cast: len={e_cast} cvtt={saw_cvtt} cvti={saw_cvti}"); fail_cnt += 1i32 }
+
+  // fabs + tensor_fp8_e4m3_quant_f32 + tensor_fp8_e4m3_dequant_f32 emit valid ELF64.
+  let m_fp8: str = "mir_module \"fp8\" {\n  fn main() -> i32\n  {\n    bb0:\n      %0: f32 = const float -3.5\n      %1: f32 = call fabs(%0)\n      %2: [f32; 1] = make_agg array(%1)\n      %3: u8 = const uint 0\n      %4: [u8; 1] = make_agg array(%3)\n      %5: u64 = const uint 0\n      %6: u64 = const uint 1\n      %7: &[f32] = intrinsic \"subslice\"(%2, %5, %6)\n      %8: &mut [u8] = intrinsic \"subslice_mut\"(%4, %5, %6)\n      %9: f32 = const float 1.0\n      %10: i32 = call tensor_fp8_e4m3_quant_f32(%7, %8, %6, %9)\n      %11: &[u8] = intrinsic \"subslice\"(%4, %5, %6)\n      %12: &mut [f32] = intrinsic \"subslice_mut\"(%2, %5, %6)\n      %13: i32 = call tensor_fp8_e4m3_dequant_f32(%11, %12, %6, %9)\n      return %13\n  }\n}\n"
+  let n_fp8: usize = str_to_buf(in_buf.as_flat_mut(), m_fp8)
+  let e_fp8: i64 = compile_mir_to_elf_x64(&in_buf[0usize..n_fp8], out_elf.as_flat_mut(), out_err.as_flat_mut())
+  if check_elf64_header(out_elf.as_flat(), e_fp8) {
+    ok_cnt += 1i32
+  } else {
+    eprintln("FAIL fp8_e4m3_and_fabs: len={e_fp8}")
+    fail_cnt += 1i32
+  }
+
+  // mmap_live_handles + mmap_open + mmap_close: 2 PT_LOAD segments (RX code + RW zero-file .bss page, W^X intact).
+  let m_live: str = "mir_module \"mmap_live\" {\n  fn main() -> i32\n  {\n    bb0:\n      %0: i64 = call mmap_live_handles()\n      %1: str = const str \"/tmp/phase_live.bin\"\n      %2: i64 = call mmap_open(%1)\n      %3: i64 = call mmap_close(%2)\n      %4: i64 = binop add %0, %3\n      %5: i32 = cast %4 to i32\n      return %5\n  }\n}\n"
+  let n_live: usize = str_to_buf(in_buf.as_flat_mut(), m_live)
+  let e_live: i64 = compile_mir_to_elf_x64(&in_buf[0usize..n_live], out_elf.as_flat_mut(), out_err.as_flat_mut())
+  if e_live > 176i64 &&
+     rd_u16(out_elf.as_flat(), 56usize) == 2u16 &&
+     rd_u64(out_elf.as_flat(), 24usize) == 0x4000b0u64 &&
+     rd_u32(out_elf.as_flat(), 64usize) == 1u32 &&
+     rd_u32(out_elf.as_flat(), 68usize) == 5u32 &&
+     rd_u32(out_elf.as_flat(), 120usize) == 1u32 &&
+     rd_u32(out_elf.as_flat(), 124usize) == 6u32 &&
+     rd_u64(out_elf.as_flat(), 152usize) == 0u64 &&
+     rd_u64(out_elf.as_flat(), 160usize) == 0x1000u64 {
+    ok_cnt += 1i32
+  } else {
+    eprintln("FAIL mmap_live_handles_wx_bss: len={e_live}")
+    fail_cnt += 1i32
+  }
+
+  // mmap_read_u8, mmap_read_u32_le, mmap_read_i64_le (RT_MMAP_READ_SCALAR: stateless lseek + stack read).
+  let m_mmap_sc: str = "mir_module \"mmap_sc\" {\n  fn main() -> i32\n  {\n    bb0:\n      %0: i64 = const int 3\n      %1: i64 = const int 0\n      %2: i64 = call mmap_read_u8(%0, %1)\n      %3: i64 = call mmap_read_u32_le(%0, %1)\n      %4: i64 = call mmap_read_i64_le(%0, %1)\n      %5: i64 = binop add %2, %3\n      %6: i64 = binop add %5, %4\n      %7: i32 = cast %6 to i32\n      return %7\n  }\n}\n"
+  if test_pos(m_mmap_sc, "phase runtime trap", "mmap_read_scalar", out_elf.as_flat_mut(), out_err.as_flat_mut(), in_buf.as_flat_mut()) { ok_cnt += 1i32 } else { fail_cnt += 1i32 }
+
   // Tiny output buffer -> ELF_ERR_OUT_FULL.
   let n_small: usize = str_to_buf(in_buf.as_flat_mut(), m1)
   let rc_small: i64 = compile_mir_to_elf_x64(&in_buf[0usize..n_small], &mut out_elf[0usize..64usize], out_err.as_flat_mut())

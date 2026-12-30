@@ -11,6 +11,7 @@ mod fits;
 pub mod inline_mod;
 mod lost;
 mod outlive;
+mod small_vectors;
 pub mod steps;
 
 pub type RegionId = u32;
@@ -19,7 +20,9 @@ pub type RegionId = u32;
 /// Kept in exact set equality with `phase-cli`'s `agent_spec` attributes.
 pub const VALID_HIR_ATTRIBUTES: &[&str] = &[
     "simd",
+    "floats",
     "gpu",
+    "page",
     "inline",
     "noinline",
     "tile",
@@ -524,6 +527,16 @@ struct BorrowTarget {
     ancestors: Vec<NodeId>,
     /// Constant subslice range `[lo, hi)` when known (e.g. `&mut a[0usize..4usize]`).
     const_range: Option<(u64, u64)>,
+    /// Symbolic subslice range `[lo, hi)` when endpoints are simple keys (e.g. `0..k`, `k..a.len`).
+    sym_range: Option<(String, String)>,
+}
+
+fn sym_ranges_disjoint(a: Option<&(String, String)>, b: Option<&(String, String)>) -> bool {
+    match (a, b) {
+        (Some((_, hi1)), Some((lo2, _))) if hi1 == lo2 => true,
+        (Some((lo1, _)), Some((_, hi2))) if hi2 == lo1 => true,
+        _ => false,
+    }
 }
 
 fn extract_const_u64(expr: &Expr) -> Option<u64> {
@@ -796,6 +809,7 @@ struct ActiveBorrow {
     field_path: Vec<String>,
     const_index: Option<u64>,
     const_range: Option<(u64, u64)>,
+    sym_range: Option<(String, String)>,
     dyn_index_node: Option<NodeId>,
     span: Span,
 }
@@ -867,6 +881,7 @@ struct Checker {
     fns: HashMap<String, FnSigInfo>,
     fn_asts: HashMap<String, (Vec<(String, bool)>, Block)>,
     fn_has_impure_ffi: HashSet<String>,
+    fn_has_link_name: HashSet<String>,
     current_fn_tparams: HashMap<String, (Mode, bool)>,
     current_fn_param_ids: HashSet<NodeId>,
     active_le_facts: Vec<(Expr, Expr, Vec<(String, Option<NodeId>)>)>,
@@ -902,11 +917,20 @@ struct Checker {
 /// What to write for a list or a map whose name comes from another language or a type list.
 fn start_words(name: &str) -> &'static str {
     match name.split("::").next().unwrap_or(name) {
-        "StrMapI64" | "StrMapF64" | "StrMap" | "HashMap" | "BTreeMap" | "Map" | "dict" | "defaultdict" | "Counter" => {
+        "StrMapI64" | "StrMapF64" | "StrMapStr" | "StrMap" | "HashMap" | "BTreeMap" | "Map" | "dict" | "defaultdict" | "Counter" => {
             ": a word map starts with `map()`, then `m[word] += 1`"
         }
         "StrList" | "VecI64" | "VecF64" | "Vec" | "List" | "Array" => ": a list starts with `[]`, then `xs.push(3)`",
         _ => "",
+    }
+}
+
+/// What a list or a text is called here, for the names it has in other languages.
+fn foreign_type(name: &str, args: &[HirType]) -> Option<String> {
+    match (name, args) {
+        ("Vec" | "vector" | "Array" | "ArrayList" | "list", [one]) => Some(format!("List<{one}>")),
+        ("String" | "string" | "std::string", []) => Some("str".to_string()),
+        _ => None,
     }
 }
 
@@ -941,6 +965,30 @@ fn bridge(expected: &HirType, actual: &HirType) -> &'static str {
     }
 }
 
+/// `&[str]` in a function's first line, and a list that grows handed to it.
+fn list_input(expected: &HirType, actual: &HirType) -> String {
+    let look = match expected {
+        HirType::RefSlice { .. } => true,
+        HirType::Ref { inner, .. } => matches!(inner.as_ref(), HirType::Slice { .. } | HirType::RefSlice { .. }),
+        _ => false,
+    };
+    let list = match actual {
+        HirType::Ref { inner, .. } | HirType::MutRef { inner, .. } => inner.as_ref(),
+        own => own,
+    };
+    let (HirType::Struct { name, .. } | HirType::Named(name)) = list else { return String::new() };
+    let one = match name.as_str() {
+        "StrList" => "str",
+        "VecI64" => "i64",
+        "VecF64" => "f64",
+        own => match own.strip_prefix("List_") {
+            Some(thing) => thing,
+            None => return String::new(),
+        },
+    };
+    if look { format!(": this is a list that grows; write `&List<{one}>` for the input") } else { String::new() }
+}
+
 fn runs_once(ty: &HirType) -> &'static str {
     match ty {
         HirType::Fn { .. } => ": this `|..|` took a list, a text or a `&mut` along, so it can run only once",
@@ -949,13 +997,17 @@ fn runs_once(ty: &HirType) -> &'static str {
 }
 
 /// `xs.push(..)` on a list that can't grow.
-fn grow_words(on: &HirType, method: &str) -> &'static str {
-    match on {
+fn grow_words(on: &HirType, method: &str) -> String {
+    let words = match on {
         HirType::Array { .. } if matches!(method, "push" | "append" | "add") => {
             ": a list grows with `xs.push(3)`, and a growing list can hold numbers or texts, or your own struct made of those. For anything else make it as long as you need, `[first; 100]`, and count how many you use"
         }
+        HirType::Slice { elem } | HirType::RefSlice { elem, .. } if matches!(method, "push" | "append" | "add" | "remove" | "pop") => {
+            return format!(": this is a look at a list, which can change what is there but not how many; write `&mut List<{elem}>` for the input");
+        }
         _ => "",
-    }
+    };
+    words.to_string()
 }
 
 pub fn check_program(prog: &Program) -> Result<TypedHir, Vec<TypeDiag>> {
@@ -1099,6 +1151,7 @@ impl Checker {
             fns: HashMap::new(),
             fn_asts: HashMap::new(),
             fn_has_impure_ffi: HashSet::new(),
+            fn_has_link_name: HashSet::new(),
             current_fn_tparams: HashMap::new(),
             current_fn_param_ids: HashSet::new(),
             active_le_facts: Vec::new(),
@@ -1974,6 +2027,9 @@ impl Checker {
                         }
                         if !has_pure_attr {
                             self.fn_has_impure_ffi.insert(sig.name.clone());
+                        }
+                        if has_link_name_attr {
+                            self.fn_has_link_name.insert(sig.name.clone());
                         }
                         self.fns.insert(sig.name.clone(), info);
                     }
@@ -3757,6 +3813,12 @@ impl Checker {
                             }
                         } else if let Some(alias) = self.type_aliases.get(&name) {
                             alias.clone()
+                        } else if let Some(right) = foreign_type(&name, &resolved_args) {
+                            let message = format!("there is no type `{name}`; write `{right}`");
+                            if !self.diags.iter().any(|d| d.span == ty.span && d.message == message) {
+                                self.diag("E_UNKNOWN_TYPE", message, ty.span, None);
+                            }
+                            HirType::Named(name)
                         } else if !resolved_args.is_empty() {
                             let args_str = resolved_args
                                 .iter()
@@ -4497,6 +4559,34 @@ impl Checker {
         );
     }
 
+    fn extract_sym_range_key(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Int { value, .. }) => Some(value.to_string()),
+            ExprKind::Path(p) if p.segments.len() == 1 => {
+                let b = self.lookup_var(&p.segments[0])?;
+                if b.is_mut {
+                    return None;
+                }
+                Some(format!("{}#{:?}", p.segments[0], b.decl_id))
+            }
+            ExprKind::FieldAccess { target, field } if field == "len" => {
+                self.extract_sym_range_key(target).map(|t| format!("{t}.len"))
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_sym_range(&self, expr: &Expr) -> Option<(String, String)> {
+        match &expr.kind {
+            ExprKind::Range {
+                inclusive: false,
+                start: s,
+                end: e,
+            } => Some((self.extract_sym_range_key(s)?, self.extract_sym_range_key(e)?)),
+            _ => None,
+        }
+    }
+
     fn lookup_var(&self, name: &str) -> Option<&VarBinding> {
         self.vars.get(name).and_then(|s| s.last())
     }
@@ -4657,6 +4747,7 @@ impl Checker {
                                 field_path: bt.field_path.clone(),
                                 const_index: None,
                                 const_range: bt.const_range,
+                                sym_range: bt.sym_range.clone(),
                                 dyn_index_node: None,
                                 span: Span::default(),
                             });
@@ -4672,6 +4763,7 @@ impl Checker {
                                 field_path: bt.field_path.clone(),
                                 const_index: None,
                                 const_range: bt.const_range,
+                                sym_range: bt.sym_range.clone(),
                                 dyn_index_node: None,
                                 span: Span::default(),
                             });
@@ -4792,7 +4884,9 @@ impl Checker {
     fn borrow_excluded_ids_for_root(&self, root_name: &str) -> HashSet<NodeId> {
         let mut excl = HashSet::new();
         if let Some(b) = self.lookup_var(root_name) {
-            excl.insert(b.decl_id);
+            if !b.active_extra_borrows.iter().any(|bt| bt.target_id == b.decl_id) {
+                excl.insert(b.decl_id);
+            }
             if let Some(bt) = &b.is_borrow_of {
                 for &anc in &bt.ancestors {
                     excl.insert(anc);
@@ -4879,6 +4973,160 @@ impl Checker {
 
     fn check_block(&mut self, block: &Block, expected_ret: Option<&HirType>) -> (HirType, u16) {
         self.check_block_with_consume(block, expected_ret, expected_ret.is_some())
+    }
+
+    fn slice_cursor_mutated_or_escaped(
+        name: &str,
+        stmts: &[Stmt],
+        tail: Option<&TailStmt>,
+    ) -> bool {
+        fn expr_bad(name: &str, e: &Expr, in_read_index: bool, in_len_field: bool) -> bool {
+            match &e.kind {
+                ExprKind::Path(p) => {
+                    p.segments.len() == 1
+                        && p.segments[0] == name
+                        && !(in_read_index || in_len_field)
+                }
+                ExprKind::Index { target, indices } => {
+                    expr_bad(name, target, true, false)
+                        || indices.iter().any(|i| expr_bad(name, i, false, false))
+                }
+                ExprKind::FieldAccess { target, field } => {
+                    expr_bad(name, target, false, field == "len")
+                }
+                ExprKind::Unary { op: UnaryOp::RefMut, expr } => expr_mentions(name, expr),
+                ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
+                    expr_bad(name, expr, false, false)
+                }
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    expr_bad(name, lhs, false, false) || expr_bad(name, rhs, false, false)
+                }
+                ExprKind::Call { callee, args, .. } => {
+                    expr_bad(name, callee, false, false)
+                        || args.iter().any(|a| expr_bad(name, &a.value, false, false))
+                }
+                ExprKind::Tuple(es) | ExprKind::Array(es) => {
+                    es.iter().any(|x| expr_bad(name, x, false, false))
+                }
+                ExprKind::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    ..
+                } => {
+                    expr_bad(name, cond, false, false)
+                        || block_bad(name, then_block)
+                        || else_branch.as_ref().is_some_and(|eb| match eb {
+                            ElseBranch::Block(b) => block_bad(name, b),
+                            ElseBranch::If(e) => expr_bad(name, e, false, false),
+                        })
+                }
+                ExprKind::Block(b) | ExprKind::Region { body: b, .. } => block_bad(name, b),
+                ExprKind::Range { start, end, .. } => {
+                    expr_bad(name, start, false, false) || expr_bad(name, end, false, false)
+                }
+                ExprKind::Literal(_) | ExprKind::Unit => false,
+                ExprKind::Closure { .. } => true,
+                _ => true,
+            }
+        }
+        fn expr_mentions(name: &str, e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Path(p) => p.segments.len() == 1 && p.segments[0] == name,
+                ExprKind::Index { target, indices } => {
+                    expr_mentions(name, target) || indices.iter().any(|i| expr_mentions(name, i))
+                }
+                ExprKind::FieldAccess { target, .. } => expr_mentions(name, target),
+                ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
+                    expr_mentions(name, expr)
+                }
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    expr_mentions(name, lhs) || expr_mentions(name, rhs)
+                }
+                ExprKind::Call { callee, args, .. } => {
+                    expr_mentions(name, callee)
+                        || args.iter().any(|a| expr_mentions(name, &a.value))
+                }
+                ExprKind::Tuple(es) | ExprKind::Array(es) => {
+                    es.iter().any(|x| expr_mentions(name, x))
+                }
+                ExprKind::Block(b) | ExprKind::Region { body: b, .. } => block_mentions(name, b),
+                ExprKind::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    ..
+                } => {
+                    expr_mentions(name, cond)
+                        || block_mentions(name, then_block)
+                        || else_branch.as_ref().is_some_and(|eb| match eb {
+                            ElseBranch::Block(b) => block_mentions(name, b),
+                            ElseBranch::If(e) => expr_mentions(name, e),
+                        })
+                }
+                _ => false,
+            }
+        }
+        fn block_mentions(name: &str, b: &Block) -> bool {
+            b.stmts.iter().any(|s| stmt_mentions(name, s))
+                || b.tail.as_ref().is_some_and(|t| tail_mentions(name, t))
+        }
+        fn tail_mentions(name: &str, t: &TailStmt) -> bool {
+            match t {
+                TailStmt::Expr(e) | TailStmt::Let { init: e, .. } => expr_mentions(name, e),
+                TailStmt::Assign { lhs, rhs, .. } => {
+                    expr_mentions(name, lhs) || expr_mentions(name, rhs)
+                }
+                TailStmt::Return { value, .. } => {
+                    value.as_ref().is_some_and(|e| expr_mentions(name, e))
+                }
+                _ => false,
+            }
+        }
+        fn stmt_mentions(name: &str, s: &Stmt) -> bool {
+            match s {
+                Stmt::Tail(t) => tail_mentions(name, t),
+                Stmt::For { iter, body, .. } => {
+                    expr_mentions(name, iter) || block_mentions(name, body)
+                }
+                Stmt::While { cond, body, .. } => {
+                    expr_mentions(name, cond) || block_mentions(name, body)
+                }
+                Stmt::Unsafe { body, .. } | Stmt::ParBlock { body, .. } => {
+                    block_mentions(name, body)
+                }
+                _ => false,
+            }
+        }
+        fn tail_bad(name: &str, t: &TailStmt) -> bool {
+            match t {
+                TailStmt::Expr(e) | TailStmt::Let { init: e, .. } => expr_bad(name, e, false, false),
+                TailStmt::Assign { lhs, rhs, .. } => {
+                    expr_mentions(name, lhs) || expr_bad(name, rhs, false, false)
+                }
+                TailStmt::Return { value, .. } => {
+                    value.as_ref().is_some_and(|e| expr_bad(name, e, false, false))
+                }
+                _ => true,
+            }
+        }
+        fn stmt_bad(name: &str, s: &Stmt) -> bool {
+            match s {
+                Stmt::Tail(t) => tail_bad(name, t),
+                Stmt::For { iter, body, .. } => expr_bad(name, iter, false, false) || block_bad(name, body),
+                Stmt::While { cond, body, .. } => {
+                    expr_bad(name, cond, false, false) || block_bad(name, body)
+                }
+                Stmt::ParFor { .. } | Stmt::ParBlock { .. } => true,
+                Stmt::Unsafe { body, .. } => block_bad(name, body),
+                _ => true,
+            }
+        }
+        fn block_bad(name: &str, b: &Block) -> bool {
+            b.stmts.iter().any(|s| stmt_bad(name, s))
+                || b.tail.as_ref().is_some_and(|t| tail_bad(name, t))
+        }
+        stmts.iter().any(|s| stmt_bad(name, s)) || tail.is_some_and(|t| tail_bad(name, t))
     }
 
     fn precollect_loop_borrow_repoints(&mut self, block: &Block) {
@@ -4976,6 +5224,7 @@ impl Checker {
         self.push_scope(ScopeKind::Block, self.current_region());
         let mut eff = effect::PURE;
         let mut diverges = false;
+        let mut saved_outer_borrows: Vec<(String, Option<BorrowTarget>, Vec<BorrowTarget>)> = Vec::new();
 
         let mut last_stmt_val_ty: Option<HirType> = None;
         let stmts_len = block.stmts.len();
@@ -5032,26 +5281,97 @@ impl Checker {
             }
             let (s_eff, s_div) = self.check_stmt_with_div(stmt);
             self.live_after_names = prev_live_after;
+            if let Stmt::Tail(TailStmt::Let { pattern, init, .. }) = stmt {
+                if let PatternKind::Path(pp) = &pattern.kind {
+                    if pp.segments.len() == 1 {
+                        let is_plain_range_subslice = matches!(
+                            &init.kind,
+                            ExprKind::Index { target, indices }
+                                if indices.len() == 1
+                                    && matches!(&indices[0].kind, ExprKind::Range { .. })
+                                    && !matches!(
+                                        &target.kind,
+                                        ExprKind::FieldAccess { target: tbl, .. }
+                                            if self
+                                                .node_types
+                                                .get(&tbl.id)
+                                                .is_some_and(|t| self.resolve_soa_for_field(t).is_some())
+                                    )
+                        );
+                        if is_plain_range_subslice {
+                            let cname = &pp.segments[0];
+                            let is_mut_slice_borrow = self
+                                .lookup_var(cname)
+                                .is_some_and(|b| {
+                                    matches!(self.resolve_infer(&b.ty), HirType::Slice { .. })
+                                        && b.is_borrow_of.as_ref().is_some_and(|bt| bt.is_mut)
+                                });
+                            if is_mut_slice_borrow
+                                && !Self::slice_cursor_mutated_or_escaped(
+                                    cname,
+                                    &block.stmts[idx + 1..],
+                                    block.tail.as_deref(),
+                                )
+                            {
+                                if let Some(b) = self.lookup_var_mut(cname) {
+                                    if let Some(ref mut bt) = b.is_borrow_of {
+                                        bt.is_mut = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             eff |= s_eff;
             if s_div {
                 diverges = true;
             }
             if !diverges && (idx + 1 < stmts_len || block.tail.is_some()) {
-                let scope_names: Vec<String> = self
+                let cur_scope_names: Vec<String> = self
                     .scopes
                     .last()
                     .map(|f| f.bindings.clone())
                     .unwrap_or_default();
+                let mut scope_names: Vec<String> = cur_scope_names.clone();
+                if self.live_after_names.is_some() && self.scopes.len() > 1 {
+                    for f in self.scopes[..self.scopes.len() - 1].iter().rev() {
+                        for nm in &f.bindings {
+                            if !scope_names.contains(nm)
+                                && self.lookup_var(nm).is_some_and(|b| {
+                                    b.decl_loop_depth == self.loop_depth
+                                        && self.synthetic_ret_borrow_bindings.contains(&b.decl_id)
+                                })
+                            {
+                                scope_names.push(nm.clone());
+                            }
+                        }
+                    }
+                }
                 let is_releasable_borrow = |this: &Self, b: &VarBinding| {
                     (b.is_borrow_of.is_some() || !b.active_extra_borrows.is_empty())
                         && (this.synthetic_ret_borrow_bindings.contains(&b.decl_id)
                             || (b.decl_loop_depth == this.loop_depth
-                                && matches!(
+                                && (matches!(
                                     this.resolve_infer(&b.ty),
                                     HirType::Slice { .. }
                                         | HirType::RefSlice { .. }
                                         | HirType::Fn { .. }
-                                )))
+                                ) || (b
+                                    .is_borrow_of
+                                    .as_ref()
+                                    .is_some_and(|bt| bt.const_range.is_some_and(|(lo, hi)| hi == lo.saturating_add(1)))
+                                    && matches!(
+                                        this.resolve_infer(&b.ty),
+                                        HirType::Ref { inner, .. } | HirType::MutRef { inner, .. }
+                                            if !matches!(
+                                                this.resolve_infer(&inner),
+                                                HirType::Ref { .. }
+                                                    | HirType::MutRef { .. }
+                                                    | HirType::RefSlice { .. }
+                                                    | HirType::Slice { .. }
+                                            )
+                                    )))))
                 };
                 let has_live_borrow = scope_names.iter().any(|nm| {
                     self.lookup_var(nm).is_some_and(|b| is_releasable_borrow(self, b))
@@ -5102,10 +5422,19 @@ impl Checker {
                         })
                         .collect();
                     for nm in to_release {
+                        let is_outer = !cur_scope_names.contains(&nm);
                         if let Some(stack) = self.vars.get_mut(&nm) {
                             if let Some(b) = stack.last_mut() {
-                                b.is_borrow_of = None;
-                                b.active_extra_borrows.clear();
+                                if is_outer {
+                                    saved_outer_borrows.push((
+                                        nm.clone(),
+                                        b.is_borrow_of.take(),
+                                        std::mem::take(&mut b.active_extra_borrows),
+                                    ));
+                                } else {
+                                    b.is_borrow_of = None;
+                                    b.active_extra_borrows.clear();
+                                }
                             }
                         }
                     }
@@ -5187,6 +5516,14 @@ impl Checker {
 
         // Record live borrow targets for the block's tail expression BEFORE `pop_scope` drops inner bindings!
         self.record_block_tail_borrows(block.id, block);
+        for (nm, bo, extra) in saved_outer_borrows.into_iter().rev() {
+            if let Some(stack) = self.vars.get_mut(&nm) {
+                if let Some(b) = stack.last_mut() {
+                    b.is_borrow_of = bo;
+                    b.active_extra_borrows = extra;
+                }
+            }
+        }
         let exit_plan = self.pop_scope(block.span);
         self.scope_exits.insert(block.id, exit_plan);
         self.record_node(block.id, res_ty.clone(), eff);
@@ -5725,6 +6062,7 @@ impl Checker {
                                     field_path: cur_path.clone(),
                                     ancestors: Vec::new(),
                                     const_range: None,
+                                    sym_range: None,
                                 })
                             })
                         });
@@ -6348,7 +6686,30 @@ impl Checker {
             TailStmt::Return { id, span, value } => {
                 let expected_ret_eff = expected_ret.cloned().or_else(|| self.current_fn_ret.clone());
                 let (ty, eff) = if let Some(v) = value {
+                    let mut bound = HashSet::new();
+                    let mut out = Vec::new();
+                    self.collect_free_vars(v, &mut bound, &mut out);
+                    let ret_uses: HashSet<String> = out.into_iter().map(|(n, _)| n).collect();
+                    let mut dead = Vec::new();
+                    for stack in self.vars.values() {
+                        if let Some(b) = stack.last() {
+                            if b.state != BindingState::Moved
+                                && (b.is_borrow_of.is_some() || !b.active_extra_borrows.is_empty())
+                                && self.synthetic_ret_borrow_bindings.contains(&b.decl_id)
+                                && !ret_uses.contains(&b.name)
+                                && !self.dead_borrow_ids.contains(&b.decl_id)
+                            {
+                                dead.push(b.decl_id);
+                            }
+                        }
+                    }
+                    for did in &dead {
+                        self.dead_borrow_ids.insert(*did);
+                    }
                     let (vty, veff) = self.check_expr_with_mode(v, true);
+                    for did in &dead {
+                        self.dead_borrow_ids.remove(did);
+                    }
                     if let Some(r) = vty.region_bound() {
                         if r != 0 && r < 10000 {
                             self.diag(
@@ -6501,7 +6862,19 @@ impl Checker {
             | HirType::Mps { .. } => false,
             HirType::Tuple(ts) => ts.iter().any(|t| self.type_can_hold_borrow(t)),
             HirType::Array { elem, .. } => self.type_can_hold_borrow(&elem),
+            HirType::Struct { fields, .. } => !fields.iter().all(|(_, t, _)| self.is_only_numbers(t)),
             _ => true,
+        }
+    }
+
+    /// Numbers, letters and yes or no, or a struct or list of a fixed length made of nothing else.
+    /// Text and grids don't count: they can point at memory that ends.
+    fn is_only_numbers(&self, ty: &HirType) -> bool {
+        match self.resolve_infer(ty) {
+            HirType::Bool | HirType::Int(_) | HirType::UInt(_) | HirType::Float(_) | HirType::Char => true,
+            HirType::Array { elem, .. } => self.is_only_numbers(&elem),
+            HirType::Struct { fields, .. } => fields.iter().all(|(_, t, _)| self.is_only_numbers(t)),
+            _ => false,
         }
     }
 
@@ -6550,18 +6923,24 @@ impl Checker {
                         field_path: merged,
                         ancestors,
                         const_range: bt.const_range,
+                        sym_range: bt.sym_range,
                     });
                 }
                 let root = self.root_var_name(inner)?;
                 let b = self.lookup_var(&root)?;
-                let const_range = if let ExprKind::Index { indices, .. } = &inner.kind {
+                let (const_range, sym_range) = if let ExprKind::Index { indices, .. } = &inner.kind {
                     if indices.len() == 1 {
-                        extract_const_range(&indices[0])
+                        (
+                            extract_const_range(&indices[0]).or_else(|| {
+                                extract_const_u64(&indices[0]).map(|k| (k, k.saturating_add(1)))
+                            }),
+                            self.extract_sym_range(&indices[0]),
+                        )
                     } else {
-                        None
+                        (None, None)
                     }
                 } else {
-                    None
+                    (None, None)
                 };
                 Some(BorrowTarget {
                     target_id: b.decl_id,
@@ -6569,6 +6948,7 @@ impl Checker {
                     field_path,
                     ancestors: Vec::new(),
                     const_range,
+                    sym_range,
                 })
             }
             ExprKind::Index { target, indices }
@@ -6576,6 +6956,7 @@ impl Checker {
                     && matches!(indices[0].kind, ExprKind::Range { .. }) =>
             {
                 let const_range = extract_const_range(&indices[0]);
+                let sym_range = self.extract_sym_range(&indices[0]);
                 if let Some(bt) = self.extract_borrow_target_inner(target, true) {
                     let merged_range = match (bt.const_range, const_range) {
                         (Some((outer_lo, outer_hi)), Some((lo, hi))) => {
@@ -6592,6 +6973,7 @@ impl Checker {
                         field_path: bt.field_path,
                         ancestors: bt.ancestors,
                         const_range: merged_range,
+                        sym_range: sym_range.or(bt.sym_range),
                     });
                 }
                 let root = self.root_var_name(target)?;
@@ -6609,6 +6991,7 @@ impl Checker {
                     field_path,
                     ancestors: Vec::new(),
                     const_range,
+                    sym_range,
                 })
             }
             ExprKind::Unary {
@@ -6704,7 +7087,7 @@ impl Checker {
                     }
                 }
                 if let ExprKind::FieldAccess { target, field } = &callee.kind {
-                    if field == "as_flat_mut" {
+                    if field == "as_flat_mut" || field == "as_flat" || field == "as_bytes" {
                         let is_mut = field == "as_flat_mut";
                         if let Some(bt) = self.extract_borrow_target_inner(target, true) {
                             return Some(BorrowTarget {
@@ -6713,6 +7096,7 @@ impl Checker {
                                 field_path: bt.field_path,
                                 ancestors: bt.ancestors,
                                 const_range: None,
+                                    sym_range: None,
                             });
                         }
                         if let Some(root) = self.root_var_name(target) {
@@ -6723,6 +7107,7 @@ impl Checker {
                                     field_path: self.extract_field_path(target),
                                     ancestors: Vec::new(),
                                     const_range: None,
+                                    sym_range: None,
                                 });
                             }
                         }
@@ -6762,10 +7147,10 @@ impl Checker {
                 if in_place || self.expr_type_can_hold_borrow(expr.id) {
                     let is_range = indices.len() == 1
                         && matches!(&indices[0].kind, ExprKind::Range { .. });
-                    let const_range_opt = if indices.len() == 1 {
-                        extract_const_range(&indices[0])
+                    let (const_range_opt, sym_range_opt) = if indices.len() == 1 {
+                        (extract_const_range(&indices[0]), self.extract_sym_range(&indices[0]))
                     } else {
-                        None
+                        (None, None)
                     };
                     if let Some(mut bt) = self.extract_borrow_target_inner(inner, in_place) {
                         if is_range && !in_place {
@@ -6821,6 +7206,7 @@ impl Checker {
                                     field_path: self.extract_field_path(inner),
                                     ancestors: Vec::new(),
                                     const_range: const_range_opt,
+                                    sym_range: sym_range_opt,
                                 });
                             }
                         }
@@ -6874,6 +7260,7 @@ impl Checker {
                                 field_path: self.extract_field_path(expr),
                                 ancestors: Vec::new(),
                                 const_range: None,
+                                    sym_range: None,
                             });
                         }
                     }
@@ -7120,6 +7507,7 @@ impl Checker {
                                                     field_path: self.extract_field_path(&arg.value),
                                                     ancestors: Vec::new(),
                                                     const_range: None,
+                                    sym_range: None,
                                                 };
                                                 if !out.contains(&bt) {
                                                     out.push(bt);
@@ -7152,6 +7540,53 @@ impl Checker {
             ExprKind::Tuple(es) | ExprKind::Array(es) => {
                 for e in es {
                     self.extract_all_borrow_targets(e, out);
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Ref | UnaryOp::RefMut,
+                expr: inner,
+            } => {
+                let transitive_tid = if let Some(bt) = self.extract_borrow_target(expr) {
+                    let tid = bt.target_id;
+                    if !out.contains(&bt) {
+                        out.push(bt);
+                    }
+                    Some(tid)
+                } else {
+                    None
+                };
+                if let Some(root) = self.root_var_name(inner) {
+                    if let Some(rb) = self.lookup_var(&root) {
+                        let rty = self.resolve_infer(&rb.ty);
+                        if transitive_tid != Some(rb.decl_id)
+                            && !matches!(
+                                rty,
+                                HirType::Ref { .. }
+                                    | HirType::MutRef { .. }
+                                    | HirType::RefSlice { .. }
+                                    | HirType::Slice { .. }
+                            )
+                        {
+                            let is_mut = matches!(
+                                expr.kind,
+                                ExprKind::Unary {
+                                    op: UnaryOp::RefMut,
+                                    ..
+                                }
+                            );
+                            let owner_bt = BorrowTarget {
+                                target_id: rb.decl_id,
+                                is_mut,
+                                field_path: self.extract_field_path(inner),
+                                ancestors: Vec::new(),
+                                const_range: None,
+                                    sym_range: None,
+                            };
+                            if !out.contains(&owner_bt) {
+                                out.push(owner_bt);
+                            }
+                        }
+                    }
                 }
             }
             _ => {
@@ -7773,6 +8208,14 @@ impl Checker {
                 true
             }
             (
+                "as_ptr",
+                HirType::Tensor { .. }
+                | HirType::Slice { .. }
+                | HirType::RefSlice { .. }
+                | HirType::Array { .. }
+                | HirType::Str,
+            ) => true,
+            (
                 "len" | "is_empty",
                 HirType::Tensor { .. }
                 | HirType::Slice { .. }
@@ -8215,15 +8658,40 @@ impl Checker {
             HirType::MutRef { .. } | HirType::RefSlice { is_mut: true, .. }
         ) {
             let is_direct_var = matches!(&arg_expr.kind, ExprKind::Path(p) if p.segments.len() == 1);
-            if !is_direct_var {
-                if let Some(reason) = self.place_immut_violation(arg_expr) {
-                    if reason.starts_with("immutable reference") {
-                        self.diag(
-                            "E_IMMUT_BORROW",
-                            format!("cannot mutably borrow through {reason}"),
-                            arg_span,
-                            Some(arg_expr.id),
-                        );
+            let immut_reason = if !is_direct_var {
+                self.place_immut_violation(arg_expr)
+            } else {
+                None
+            };
+            if let Some(reason) = &immut_reason {
+                if reason.starts_with("immutable reference") {
+                    self.diag(
+                        "E_IMMUT_BORROW",
+                        format!("cannot mutably borrow through {reason}"),
+                        arg_span,
+                        Some(arg_expr.id),
+                    );
+                }
+            }
+            // Direct mutable subslice argument `a[lo..hi]` passed to `&mut [T]`:
+            // allowed only at direct call sites (not inside Option<&mut [T]>) when
+            // the sliced place is mutable.
+            if immut_reason.is_none()
+                && matches!(&arg_expr.kind, ExprKind::Index { .. })
+            {
+                let expected_slice_elem = match expected_pt {
+                    HirType::MutRef { inner, .. } => match inner.as_ref() {
+                        HirType::Slice { elem } => Some(elem),
+                        _ => None,
+                    },
+                    HirType::RefSlice { elem, is_mut: true, .. } => Some(elem),
+                    _ => None,
+                };
+                if let (Some(ee), HirType::Slice { elem: ae }) =
+                    (expected_slice_elem, resolved_aty)
+                {
+                    if self.types_structurally_compatible(ee, ae) {
+                        return;
                     }
                 }
             }
@@ -8708,7 +9176,8 @@ impl Checker {
                             AssignOp::DivAssign => BinOp::Div,
                             AssignOp::Assign => unreachable!(),
                         };
-                        let _ = self.check_binary_op_types(bin_op, &b.ty, &eff_rhs, span, lhs.id);
+                        let out = self.check_binary_op_types(bin_op, &b.ty, &eff_rhs, span, lhs.id);
+                        self.check_step_keeps_kind(&b.ty, &out, span, lhs.id);
                     }
                     let node_ty = self.resolve_infer(&b.ty);
                     self.record_node(lhs.id, node_ty.clone(), effect::MEM_WRITE);
@@ -8803,7 +9272,7 @@ impl Checker {
                         }
                         if !is_soa_assign {
                             let target_range = target_bt.as_ref().and_then(|bt| bt.const_range);
-                            let cur_const_idx = if indices.len() == 1 {
+                            let cur_const_idx = if indices.len() == 1 && (target_range.is_none() || fpath.is_empty()) {
                                 extract_const_u64(&indices[0]).map(|k| {
                                     target_range
                                         .map(|(rlo, _)| rlo.saturating_add(k))
@@ -8826,6 +9295,12 @@ impl Checker {
                                     (ab.const_range, target_range)
                                 {
                                     return lo1 < hi2 && lo2 < hi1;
+                                }
+                                if sym_ranges_disjoint(
+                                    ab.sym_range.as_ref(),
+                                    target_bt.as_ref().and_then(|bt| bt.sym_range.as_ref()),
+                                ) {
+                                    return false;
                                 }
                                 true
                             }) {
@@ -8953,7 +9428,8 @@ impl Checker {
                         AssignOp::DivAssign => BinOp::Div,
                         AssignOp::Assign => unreachable!(),
                     };
-                    let _ = self.check_binary_op_types(bin_op, &elem_ty, &eff_rhs, span, lhs.id);
+                    let out = self.check_binary_op_types(bin_op, &elem_ty, &eff_rhs, span, lhs.id);
+                    self.check_step_keeps_kind(&elem_ty, &out, span, lhs.id);
                 }
                 let elem_ty = self.resolve_infer(&elem_ty);
                 self.record_node(lhs.id, elem_ty.clone(), eff);
@@ -9697,6 +10173,30 @@ impl Checker {
                             return (ty, effect::PURE);
                         }
                     }
+                    if p.segments[1] == "splat"
+                        && matches!(p.segments[0].as_str(), "f32x4" | "i32x4" | "f64x2" | "i64x2")
+                    {
+                        let elem_ty = match p.segments[0].as_str() {
+                            "f32x4" => HirType::Float(32),
+                            "i32x4" => HirType::Int(32),
+                            "f64x2" => HirType::Float(64),
+                            "i64x2" => HirType::Int(64),
+                            _ => unreachable!(),
+                        };
+                        let vec_ty = HirType::Struct {
+                            name: p.segments[0].clone(),
+                            mode: Mode::Copy,
+                            fields: Vec::new(),
+                        };
+                        let fn_ty = HirType::Fn {
+                            params: vec![elem_ty],
+                            ret: Box::new(vec_ty),
+                            mode: Mode::Copy,
+                            region: None,
+                        };
+                        self.record_node(expr.id, fn_ty.clone(), effect::PURE);
+                        return (fn_ty, effect::PURE);
+                    }
                     self.diag(
                         "E_UNBOUND_VAR",
                         format!("unbound path `{}`{}", name, start_words(&name)),
@@ -10238,15 +10738,42 @@ impl Checker {
                                         Some(expr.id),
                                     );
                                 }
-                                let tid = self
-                                    .extract_borrow_target(inner)
-                                    .map(|bt| bt.target_id)
-                                    .unwrap_or(b.decl_id);
+                                // Taking `&mut q` of a local immutable view/ref handle (`&[T]` or `&T`)
+                                // only borrows `q`'s own slot, never mutating the backing owner.
+                                let cur_bt = self.extract_borrow_target(inner);
+                                let cur_sym_range = cur_bt.as_ref().and_then(|bt| bt.sym_range.as_ref());
+                                let (tid, cur_const_range) = if matches!(&inner.kind, ExprKind::Path(p) if p.segments.len() == 1)
+                                    && matches!(
+                                        self.resolve_infer(&inner_ty),
+                                        HirType::RefSlice { is_mut: false, .. }
+                                            | HirType::Ref { .. }
+                                    )
+                                {
+                                    (b.decl_id, None)
+                                } else {
+                                    (
+                                        cur_bt
+                                            .as_ref()
+                                            .map(|bt| bt.target_id)
+                                            .unwrap_or(b.decl_id),
+                                        cur_bt.as_ref().and_then(|bt| bt.const_range),
+                                    )
+                                };
                                 let excl = self.borrow_excluded_ids_for_root(&root);
                                 let active = self.active_borrows_of(tid);
                                 if active.iter().any(|ab| {
-                                    !excl.contains(&ab.borrower_id)
-                                        && field_paths_overlap(&ab.field_path, &cur_path)
+                                    if excl.contains(&ab.borrower_id)
+                                        || !field_paths_overlap(&ab.field_path, &cur_path)
+                                        || sym_ranges_disjoint(ab.sym_range.as_ref(), cur_sym_range)
+                                    {
+                                        return false;
+                                    }
+                                    if let (Some((lo1, hi1)), Some((lo2, hi2))) =
+                                        (ab.const_range, cur_const_range)
+                                    {
+                                        return lo1 < hi2 && lo2 < hi1;
+                                    }
+                                    true
                                 }) {
                                     self.diag(
                                         "E_BORROW_ALIAS",
@@ -10767,8 +11294,10 @@ impl Checker {
                         } else {
                             t.clone()
                         }
+                    } else if field == "len" && matches!(name.as_str(), "VecI64" | "VecF64") {
+                        HirType::UInt(64)
                     } else if matches!(field.as_str(), "len" | "length" | "size")
-                        && matches!(name.as_str(), "StrList" | "VecI64" | "VecF64" | "StrMapI64" | "StrMapF64")
+                        && matches!(name.as_str(), "StrList" | "VecI64" | "VecF64" | "StrMapI64" | "StrMapF64" | "StrMapStr")
                     {
                         let what = if name.starts_with("StrMap") { "map" } else { "list" };
                         let says = format!("this {what} has no `.{field}`; its length is `.len()`");
@@ -10867,6 +11396,56 @@ impl Checker {
                                             expr.span,
                                             Some(expr.id),
                                         );
+                                    } else if b.field_borrows.iter().any(|(bf, bts)| {
+                                        bf != &key
+                                            && bts.iter().any(|bt| {
+                                                bt.target_id == b.decl_id
+                                                    && field_paths_overlap(&bt.field_path, &fpath)
+                                            })
+                                    }) {
+                                        self.diag(
+                                            "E_BORROW_ALIAS",
+                                            format!(
+                                                "cannot move field `{root}.{key}` while another field of `{root}` borrows it"
+                                            ),
+                                            expr.span,
+                                            Some(expr.id),
+                                        );
+                                    }
+                                }
+                                if let Some(b) = self.lookup_var(&root).cloned() {
+                                    let excl = self.borrow_excluded_ids_for_root(&root);
+                                    if self.active_borrows_of(b.decl_id).iter().any(|ab| {
+                                        !excl.contains(&ab.borrower_id)
+                                            && field_paths_overlap(&ab.field_path, &fpath)
+                                    }) {
+                                        self.diag(
+                                            "E_BORROW_ALIAS",
+                                            format!(
+                                                "cannot move `{}.{}` while it is borrowed",
+                                                root, key
+                                            ),
+                                            expr.span,
+                                            Some(expr.id),
+                                        );
+                                    }
+                                }
+                                if let Some(b_decl_id) = self.lookup_var(&root).map(|b| b.decl_id) {
+                                    let excl = self.borrow_excluded_ids_for_root(&root);
+                                    let active = self.active_borrows_of(b_decl_id);
+                                    if active.iter().any(|ab| {
+                                        !excl.contains(&ab.borrower_id)
+                                            && field_paths_overlap(&ab.field_path, &fpath)
+                                    }) {
+                                        self.diag(
+                                            "E_BORROW_ALIAS",
+                                            format!(
+                                                "cannot move field `{}.{}` while it is borrowed",
+                                                root, key
+                                            ),
+                                            expr.span,
+                                            Some(expr.id),
+                                        );
                                     }
                                 }
                                 if let Some(vm) = self.lookup_var_mut(&root) {
@@ -10952,6 +11531,52 @@ impl Checker {
                         }
                     }
                 }
+                let mut idx_target_borrows: Vec<BorrowTarget> = Vec::new();
+                self.extract_all_borrow_targets(target, &mut idx_target_borrows);
+                if idx_target_borrows.is_empty() {
+                    if let ExprKind::Call { callee, .. } = &target.kind {
+                        if let ExprKind::FieldAccess {
+                            target: recv,
+                            field,
+                        } = &callee.kind
+                        {
+                            if matches!(
+                                field.as_str(),
+                                "as_slice" | "as_mut_slice" | "as_flat" | "as_flat_mut" | "as_bytes"
+                            ) {
+                                if let Some(root) = self.root_var_name(recv) {
+                                    if let Some(b) = self.lookup_var(&root) {
+                                        let tid = b
+                                            .is_borrow_of
+                                            .as_ref()
+                                            .map(|bt| bt.target_id)
+                                            .unwrap_or(b.decl_id);
+                                        idx_target_borrows.push(BorrowTarget {
+                                            target_id: tid,
+                                            is_mut: matches!(
+                                                field.as_str(),
+                                                "as_mut_slice" | "as_flat_mut"
+                                            ),
+                                            field_path: self.extract_field_path(recv),
+                                            ancestors: Vec::new(),
+                                            const_range: None,
+                                    sym_range: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let idx_owned_before: Vec<(NodeId, String, Vec<String>)> = idx_target_borrows
+                    .iter()
+                    .filter_map(|bt| {
+                        self.vars.values().flat_map(|st| st.iter()).find_map(|b| {
+                            (b.decl_id == bt.target_id && b.state == BindingState::Owned)
+                                .then(|| (b.decl_id, b.name.clone(), bt.field_path.clone()))
+                        })
+                    })
+                    .collect();
                 let mut idx_tys = Vec::with_capacity(indices.len());
                 for idx in indices {
                     let (ity, ie) = self.check_expr(idx);
@@ -11167,6 +11792,28 @@ impl Checker {
                                     Some(expr.id),
                                 );
                             }
+                        }
+                    }
+                }
+                if !idx_owned_before.is_empty() {
+                    for (tid, name, fpath) in idx_owned_before {
+                        let moved_now = self.vars.values().flat_map(|st| st.iter()).any(|b| {
+                            b.decl_id == tid
+                                && (b.state == BindingState::Moved
+                                    || b.moved_fields.iter().any(|mf| {
+                                        let mp: Vec<String> =
+                                            mf.split('.').map(|s| s.to_string()).collect();
+                                        field_paths_overlap(&mp, &fpath)
+                                    }))
+                        });
+                        if moved_now {
+                            self.diag(
+                                "E_BORROW_ALIAS",
+                                format!("cannot move `{name}` while indexing a view of it"),
+                                expr.span,
+                                Some(expr.id),
+                            );
+                            break;
                         }
                     }
                 }
@@ -11405,7 +12052,7 @@ impl Checker {
                                 .unwrap_or(b.decl_id);
                             let target_range = target_bt.as_ref().and_then(|bt| bt.const_range);
                             let excl = self.borrow_excluded_ids_for_root(&root);
-                            let cur_const_idx = if indices.len() == 1 {
+                            let cur_const_idx = if indices.len() == 1 && (target_range.is_none() || cur_path.is_empty()) {
                                 extract_const_u64(&indices[0]).map(|k| {
                                     target_range
                                         .map(|(rlo, _)| rlo.saturating_add(k))
@@ -11448,6 +12095,12 @@ impl Checker {
                                     (ab.const_range, cur_const_range.or(target_range))
                                 {
                                     return lo1 < hi2 && lo2 < hi1;
+                                }
+                                if sym_ranges_disjoint(
+                                    ab.sym_range.as_ref(),
+                                    target_bt.as_ref().and_then(|bt| bt.sym_range.as_ref()),
+                                ) {
+                                    return false;
                                 }
                                 true
                             }) {
@@ -12277,7 +12930,12 @@ impl Checker {
                                                 target.span,
                                                 Some(target.id),
                                             );
-                                        } else if self.root_var_name(target).is_none() {
+                                        } else if self.root_var_name(target).is_none()
+                                            && !matches!(
+                                                &target.kind,
+                                                ExprKind::Call { .. }
+                                            )
+                                        {
                                             self.diag(
                                                 "E_IMMUT_BORROW",
                                                 format!("cannot call mutating method `{field}()` on temporary value"),
@@ -12707,6 +13365,7 @@ impl Checker {
                                                     field_path: self.extract_field_path(se),
                                                     ancestors: Vec::new(),
                                                     const_range: None,
+                                    sym_range: None,
                                                 });
                                                 self.synthetic_ret_borrow_calls.insert(call_id);
                                             }
@@ -12783,6 +13442,25 @@ impl Checker {
                             Some(call_id),
                         );
                     }
+                    if let Some(mut bt) = self
+                        .extract_borrow_target_inner(target, true)
+                        .or_else(|| {
+                            self.root_var_name(target).and_then(|r| {
+                                self.lookup_var(&r).map(|b| BorrowTarget {
+                                    target_id: b.decl_id,
+                                    is_mut: false,
+                                    field_path: self.extract_field_path(target),
+                                    ancestors: Vec::new(),
+                                    const_range: None,
+                                    sym_range: None,
+                                })
+                            })
+                        })
+                    {
+                        bt.is_mut = false;
+                        self.expr_borrows.insert(call_id, vec![bt]);
+                        self.synthetic_ret_borrow_calls.insert(call_id);
+                    }
                     HirType::Ref {
                         region: resolved_recv
                             .region_bound()
@@ -12793,6 +13471,25 @@ impl Checker {
                 ("as_bytes", HirType::Tensor { elem, .. })
                     if matches!(elem.as_ref(), HirType::UInt(8)) =>
                 {
+                    if let Some(mut bt) = self
+                        .extract_borrow_target_inner(target, true)
+                        .or_else(|| {
+                            self.root_var_name(target).and_then(|r| {
+                                self.lookup_var(&r).map(|b| BorrowTarget {
+                                    target_id: b.decl_id,
+                                    is_mut: false,
+                                    field_path: self.extract_field_path(target),
+                                    ancestors: Vec::new(),
+                                    const_range: None,
+                                    sym_range: None,
+                                })
+                            })
+                        })
+                    {
+                        bt.is_mut = false;
+                        self.expr_borrows.insert(call_id, vec![bt]);
+                        self.synthetic_ret_borrow_calls.insert(call_id);
+                    }
                     HirType::Ref {
                         region: resolved_recv
                             .region_bound()
@@ -12828,6 +13525,7 @@ impl Checker {
                                     field_path: self.extract_field_path(target),
                                     ancestors: Vec::new(),
                                     const_range: None,
+                                    sym_range: None,
                                 })
                             })
                         })
@@ -12897,6 +13595,40 @@ impl Checker {
                     }
                     eff |= effect::MEM_READ;
                     HirType::Bool
+                }
+                (
+                    "as_ptr",
+                    HirType::Tensor { elem, .. }
+                    | HirType::Slice { elem, .. }
+                    | HirType::RefSlice { elem, .. }
+                    | HirType::Array { elem, .. },
+                ) => {
+                    if !arg_tys.is_empty() {
+                        self.diag(
+                            "E_ARG_COUNT",
+                            format!("`as_ptr()` expects 0 arguments, got {}", arg_tys.len()),
+                            call_span,
+                            Some(call_id),
+                        );
+                    }
+                    HirType::Ptr {
+                        is_mut: false,
+                        inner: elem.clone(),
+                    }
+                }
+                ("as_ptr", HirType::Str) => {
+                    if !arg_tys.is_empty() {
+                        self.diag(
+                            "E_ARG_COUNT",
+                            format!("`as_ptr()` expects 0 arguments, got {}", arg_tys.len()),
+                            call_span,
+                            Some(call_id),
+                        );
+                    }
+                    HirType::Ptr {
+                        is_mut: false,
+                        inner: Box::new(HirType::UInt(8)),
+                    }
                 }
                 ("rotate_left" | "rotate_right", HirType::Int(w) | HirType::UInt(w)) => {
                     if arg_tys.len() != 1 {
@@ -14438,6 +15170,41 @@ impl Checker {
                                     self.fresh_infer()
                                 }
                             }
+                        } else if matches!(sname.as_str(), "f32x4" | "i32x4" | "f64x2" | "i64x2")
+                            && matches!(field.as_str(), "store" | "reduce_add")
+                        {
+                            match field.as_str() {
+                                "store" => {
+                                    if let Some((dst_ty, dst_span, dst_id)) = arg_tys.first() {
+                                        let rdst = self.resolve_infer(dst_ty);
+                                        if matches!(
+                                            rdst,
+                                            HirType::RefSlice { is_mut: false, .. }
+                                                | HirType::Ref { .. }
+                                        ) {
+                                            self.diag(
+                                                "E_IMMUT_BORROW",
+                                                format!("cannot call `store` on immutable slice through `{sname}`"),
+                                                *dst_span,
+                                                Some(*dst_id),
+                                            );
+                                        }
+                                    }
+                                    eff |= effect::MEM_WRITE;
+                                    HirType::Unit
+                                }
+                                "reduce_add" => {
+                                    eff |= effect::PURE;
+                                    match sname.as_str() {
+                                        "f32x4" => HirType::Float(32),
+                                        "i32x4" => HirType::Int(32),
+                                        "f64x2" => HirType::Float(64),
+                                        "i64x2" => HirType::Int(64),
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
                         } else {
                             self.diag(
                                 "E_UNKNOWN_METHOD",
@@ -14500,12 +15267,41 @@ impl Checker {
                             HirType::Named(n) if n == "f64x2" => HirType::Float(64),
                             _ => HirType::Float(32),
                         }
+                    } else if matches!(base_recv, HirType::TypeParam { .. }) {
+                        let suffix = format!("__{field}");
+                        let consumes_self = self.fns.iter().any(|(fname, fi)| {
+                            fname.ends_with(&suffix)
+                                && fi.params.first().is_some_and(|(_, self_ty, _)| {
+                                    let r = self.resolve_infer(self_ty);
+                                    !matches!(
+                                        r,
+                                        HirType::Ref { .. }
+                                            | HirType::MutRef { .. }
+                                            | HirType::RefSlice { .. }
+                                    ) && r.mode() != Mode::Copy
+                                })
+                        });
+                        if consumes_self {
+                            if matches!(
+                                resolved_recv,
+                                HirType::Ref { .. } | HirType::MutRef { .. }
+                            ) {
+                                self.diag(
+                                    "E_USE_AFTER_MOVE",
+                                    format!(
+                                        "cannot move non-Copy value out of a reference to call `{field}()`"
+                                    ),
+                                    target.span,
+                                    Some(target.id),
+                                );
+                            } else {
+                                let _ = self.check_expr_with_mode(target, true);
+                            }
+                        }
+                        self.fresh_infer()
                     } else if matches!(
                         base_recv,
-                        HirType::Infer(_)
-                            | HirType::Never
-                            | HirType::TypeParam { .. }
-                            | HirType::Named(_)
+                        HirType::Infer(_) | HirType::Never | HirType::Named(_)
                     ) {
                         self.fresh_infer()
                     } else if field == "unwrap"
@@ -14605,6 +15401,45 @@ impl Checker {
                             HirType::Slice { .. } | HirType::RefSlice { .. } | HirType::Array { .. }
                         )
                     {
+                        if let ExprKind::Index { target: sub_t, indices } = &target.kind {
+                            if indices.len() == 1
+                                && matches!(indices[0].kind, ExprKind::Range { .. })
+                            {
+                                let sub_ty = self.node_types.get(&sub_t.id).map(|t| self.resolve_infer(t));
+                                let (sub_mut, reg) = match sub_ty {
+                                    Some(HirType::RefSlice { is_mut: true, region, .. }) => (true, region),
+                                    Some(HirType::MutRef { region, .. }) => (true, region),
+                                    _ => (false, None),
+                                };
+                                if sub_mut {
+                                    if let Some(slot) = self.node_types.get_mut(&target.id) {
+                                        match slot {
+                                            HirType::RefSlice { is_mut, .. } => *is_mut = true,
+                                            HirType::Slice { elem } => {
+                                                *slot = HirType::RefSlice {
+                                                    region: reg,
+                                                    elem: elem.clone(),
+                                                    is_mut: true,
+                                                    table_id: None,
+                                                    col: String::new(),
+                                                };
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let elem_ty = match &base_recv {
+                            HirType::Slice { elem }
+                            | HirType::RefSlice { elem, .. }
+                            | HirType::Array { elem, .. } => elem.as_ref().clone(),
+                            _ => unreachable!(),
+                        };
+                        let ro_ref_slice = matches!(
+                            &base_recv,
+                            HirType::RefSlice { is_mut: false, .. }
+                        );
                         if let Some(reason) = self.place_immut_violation(target) {
                             self.diag(
                                 "E_IMMUT_BORROW",
@@ -14612,15 +15447,47 @@ impl Checker {
                                 call_span,
                                 Some(call_id),
                             );
-                        } else {
+                            self.fresh_infer()
+                        } else if ro_ref_slice {
                             self.diag(
-                                "E_UNKNOWN_METHOD",
-                                format!("no method `{field}` found for type `{base_recv}`{}", grow_words(&base_recv, field)),
+                                "E_IMMUT_BORROW",
+                                format!("cannot call mutating method `{field}()` on immutable slice `{base_recv}`"),
                                 call_span,
                                 Some(call_id),
                             );
+                            self.fresh_infer()
+                        } else {
+                            if arg_tys.len() != 1 {
+                                self.diag(
+                                    "E_ARG_COUNT",
+                                    format!(
+                                        "method `{field}()` expects 1 argument, got {}",
+                                        arg_tys.len()
+                                    ),
+                                    call_span,
+                                    Some(call_id),
+                                );
+                            } else if field == "fill" {
+                                let (at, aspan, aid) = &arg_tys[0];
+                                self.check_types_compatible(&elem_ty, at, *aspan, *aid);
+                                if let Some(a) = args.first() {
+                                    self.check_contextual_int_literals(&a.value, &elem_ty);
+                                }
+                                eff |= effect::MEM_WRITE;
+                            } else {
+                                let expected_src = HirType::RefSlice {
+                                    elem: Box::new(elem_ty),
+                                    region: None,
+                                    table_id: None,
+                                    col: String::new(),
+                                    is_mut: false,
+                                };
+                                let (at, aspan, aid) = &arg_tys[0];
+                                self.check_types_compatible(&expected_src, at, *aspan, *aid);
+                                eff |= effect::MEM_READ | effect::MEM_WRITE;
+                            }
+                            HirType::Unit
                         }
-                        self.fresh_infer()
                     } else if field == "unwrap"
                         && matches!(&base_recv, HirType::Enum { name, .. } if name == "Option")
                     {
@@ -14948,7 +15815,13 @@ impl Checker {
                 if let Some((ret_ty, q_eff)) =
                     self.check_builtin_call(name, call_id, call_span, args)
                 {
-                    self.check_call_arg_borrows(call_id, args, None);
+                    // These only read what they show, so `{p.name} {p.name}` is fine.
+                    if matches!(name, "println" | "print" | "eprintln" | "eprint" | "format") {
+                        let pairs: Vec<(&Expr, Span)> = args.iter().map(|a| (&a.value, a.span)).collect();
+                        self.check_expr_list_borrows_with_shared(call_id, &pairs, "call", Some(&vec![true; pairs.len()]));
+                    } else {
+                        self.check_call_arg_borrows(call_id, args, None);
+                    }
                     self.record_node(callee.id, HirType::Unit, effect::PURE);
                     self.record_node(call_id, ret_ty.clone(), q_eff);
                     return (ret_ty, q_eff);
@@ -15294,6 +16167,26 @@ impl Checker {
                         Some(call_id),
                     );
                 }
+                if callee_name
+                    .as_ref()
+                    .is_some_and(|n| self.fn_has_link_name.contains(n))
+                    && self.unsafe_depth == 0
+                {
+                    self.diag(
+                        "E_UNSAFE_REQUIRED",
+                        "calling an `extern` function requires an `unsafe` block",
+                        call_span,
+                        Some(call_id),
+                    );
+                }
+                if fi.has_link_name && self.unsafe_depth == 0 {
+                    self.diag(
+                        "E_UNSAFE_REQUIRED",
+                        "calling an `extern` function requires an `unsafe` block",
+                        call_span,
+                        Some(call_id),
+                    );
+                }
             }
             if fi.is_qkernel {
                 eff |= effect::QUANTUM_MEASURE;
@@ -15422,6 +16315,51 @@ impl Checker {
 
         let ret_ty = if let Some(fi) = fn_info {
             self.note_copies(&fi, &subst, call_id, call_span);
+            for (i, (_, pt_i, _)) in fi.params.iter().enumerate() {
+                if let HirType::MutRef { inner: inner_i, .. } = pt_i {
+                    let mut tparams_i = HashSet::new();
+                    collect_type_params(inner_i, &mut tparams_i);
+                    let reg_i = pt_i.region_bound().filter(|&r| r >= 10000);
+                    if !tparams_i.is_empty() || reg_i.is_some() {
+                        if let Some(arg_i) = args.get(i) {
+                            let dst_expr = match &arg_i.value.kind {
+                                ExprKind::Unary { op: UnaryOp::RefMut, expr } => expr.as_ref(),
+                                _ => &arg_i.value,
+                            };
+                            if let Some(dst_root) = self.root_var_name(dst_expr) {
+                                let mut transferred = Vec::new();
+                                for (j, (_, pt_j, _)) in fi.params.iter().enumerate() {
+                                    if j == i {
+                                        continue;
+                                    }
+                                    let mut tparams_j = HashSet::new();
+                                    collect_type_params(pt_j, &mut tparams_j);
+                                    let shares_tp = !tparams_i.is_empty()
+                                        && tparams_i.iter().any(|tp| tparams_j.contains(tp));
+                                    let shares_reg = reg_i.is_some()
+                                        && pt_j.region_bound().filter(|&r| r >= 10000) == reg_i;
+                                    if shares_tp || shares_reg {
+                                        if let Some(arg_j) = args.get(j) {
+                                            self.extract_all_borrow_targets(&arg_j.value, &mut transferred);
+                                        }
+                                    }
+                                }
+                                if !transferred.is_empty() {
+                                    if let Some(vm) = self.lookup_var_mut(&dst_root) {
+                                        for bt in transferred {
+                                            let already = vm.is_borrow_of.as_ref() == Some(&bt)
+                                                || vm.active_extra_borrows.contains(&bt);
+                                            if !already {
+                                                vm.active_extra_borrows.push(bt);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut rt = substitute_type_params(&fi.ret_type, &subst);
             if !fi.ret_region_from_params.is_empty() && self.type_can_hold_borrow(&rt) {
                 let rt_res_outer = self.resolve_infer(&rt);
@@ -15442,6 +16380,35 @@ impl Checker {
                     if let Some(arg) = args.get(idx) {
                         let start = ret_bts.len();
                         self.extract_all_borrow_targets(&arg.value, &mut ret_bts);
+                        if ret_bts.len() == start {
+                            if let ExprKind::Call { callee: ac, .. } = &arg.value.kind {
+                                if let ExprKind::FieldAccess { target: at, field: af } = &ac.kind {
+                                    if matches!(af.as_str(), "as_flat" | "as_bytes") {
+                                        if let Some(bt) = self.extract_borrow_target_inner(at, true) {
+                                            ret_bts.push(BorrowTarget {
+                                                target_id: bt.target_id,
+                                                is_mut: false,
+                                                field_path: bt.field_path,
+                                                ancestors: bt.ancestors,
+                                                const_range: None,
+                                    sym_range: None,
+                                            });
+                                        } else if let Some(root) = self.root_var_name(at) {
+                                            if let Some(b) = self.lookup_var(&root) {
+                                                ret_bts.push(BorrowTarget {
+                                                    target_id: b.decl_id,
+                                                    is_mut: false,
+                                                    field_path: self.extract_field_path(at),
+                                                    ancestors: Vec::new(),
+                                                    const_range: None,
+                                    sym_range: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if self.synthetic_ret_borrow_calls.contains(&arg.value.id) { self.synthetic_ret_borrow_calls.insert(call_id); }
                         if ret_bts.len() == start {
                             let rt_res = self.resolve_infer(&rt);
@@ -15469,6 +16436,7 @@ impl Checker {
                                                     field_path: self.extract_field_path(&arg.value),
                                                     ancestors: Vec::new(),
                                                     const_range: None,
+                                    sym_range: None,
                                                 });
                                                 self.synthetic_ret_borrow_calls.insert(call_id);
                                             }
@@ -22113,6 +23081,67 @@ impl Checker {
                         }
                     }
                 }
+                ExprKind::Block(b) => {
+                    fn walk_tail(
+                        checker: &Checker,
+                        ts: &TailStmt,
+                        branch_path: &[(NodeId, usize)],
+                        borrows: &mut Vec<ArgBorrow>,
+                    ) {
+                        match ts {
+                            TailStmt::Let { init, .. } => {
+                                collect_arg_moves(checker, init, init.span, branch_path, borrows);
+                            }
+                            TailStmt::Expr(sub) => {
+                                collect_arg_moves(checker, sub, sub.span, branch_path, borrows);
+                            }
+                            TailStmt::Assign { rhs, .. } => {
+                                collect_arg_moves(checker, rhs, rhs.span, branch_path, borrows);
+                            }
+                            _ => {}
+                        }
+                    }
+                    for st in &b.stmts {
+                        if let Stmt::Tail(ts) = st {
+                            walk_tail(checker, ts, branch_path, borrows);
+                        }
+                    }
+                    if let Some(tail) = &b.tail {
+                        walk_tail(checker, tail.as_ref(), branch_path, borrows);
+                    }
+                }
+                ExprKind::Block(b) | ExprKind::Region { body: b, .. } => {
+                    for st in &b.stmts {
+                        if let Stmt::Tail(ts) = st {
+                            match ts {
+                                TailStmt::Let { init, .. } => {
+                                    collect_arg_moves(checker, init, init.span, branch_path, borrows);
+                                }
+                                TailStmt::Assign { rhs, .. } => {
+                                    collect_arg_moves(checker, rhs, rhs.span, branch_path, borrows);
+                                }
+                                TailStmt::Expr(te) => {
+                                    collect_arg_moves(checker, te, te.span, branch_path, borrows);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(tail) = &b.tail {
+                        match tail.as_ref() {
+                            TailStmt::Let { init, .. } => {
+                                collect_arg_moves(checker, init, init.span, branch_path, borrows);
+                            }
+                            TailStmt::Assign { rhs, .. } => {
+                                collect_arg_moves(checker, rhs, rhs.span, branch_path, borrows);
+                            }
+                            TailStmt::Expr(te) => {
+                                collect_arg_moves(checker, te, te.span, branch_path, borrows);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -22126,7 +23155,8 @@ impl Checker {
                 .unwrap_or(false);
             collect_arg_borrows(self, e, sp, &[], shared_reborrow, &mut borrows);
             if shared_reborrow_slots.is_some()
-                && (!shared_reborrow || matches!(&e.kind, ExprKind::Call { .. }))
+                && (!shared_reborrow
+                    || matches!(&e.kind, ExprKind::Call { .. } | ExprKind::Block(_)))
             {
                 collect_arg_moves(self, e, sp, &[], &mut borrows);
             }
@@ -22561,6 +23591,7 @@ impl Checker {
                         field_path: Vec::new(),
                         ancestors: Vec::new(),
                         const_range: None,
+                                    sym_range: None,
                     };
                     if !closure_borrows.contains(&bt) {
                         closure_borrows.push(bt);
@@ -22613,7 +23644,7 @@ impl Checker {
         }
 
         // A closure gets its own copy of a number, a true or false or a small struct. Inside, the
-        // copy can't change: the change would be gone when the closure ends (issue 309).
+        // copy can't change: the change would be gone when the closure ends.
         let copied: Vec<String> = captured_bindings_for_body
             .iter()
             .filter(|b| b.mode == Mode::Copy && b.is_mut)
@@ -27200,6 +28231,11 @@ impl Checker {
                     }
                 };
                 if !is_unresolved(&rl) && !is_unresolved(&rr) {
+                    if op != BinOp::Rem {
+                        if let Some(v) = self.small_vector_result(&rl, &rr) {
+                            return v;
+                        }
+                    }
                     let valid = if is_int(&rl) && is_int(&rr) {
                         true
                     } else if is_float(&rl) && is_float(&rr) {
@@ -27255,6 +28291,22 @@ impl Checker {
         }
     }
 
+    /// Element compatibility for pointer-backed views (`&[T]`, `&mut [T]`, slices).
+    /// Unlike scalar literals, view elements are accessed directly by memory stride,
+    /// so mismatched integer widths/signedness (e.g. `i64` vs `i32` or `u8`) must be refused
+    /// instead of silently reading or writing partial bytes.
+    fn slice_elem_compatible(&self, expected: &HirType, actual: &HirType) -> bool {
+        let e = self.resolve_infer(expected);
+        let a = self.resolve_infer(actual);
+        match (&e, &a) {
+            (HirType::Int(w1), HirType::Int(w2))
+            | (HirType::UInt(w1), HirType::UInt(w2)) => w1 == w2,
+            (HirType::Int(_), HirType::UInt(_))
+            | (HirType::UInt(_), HirType::Int(_)) => false,
+            _ => self.types_structurally_compatible(&e, &a),
+        }
+    }
+
     fn types_structurally_compatible(&self, expected: &HirType, actual: &HirType) -> bool {
         let expected = self.resolve_infer(expected);
         let actual = self.resolve_infer(actual);
@@ -27289,28 +28341,28 @@ impl Checker {
                 HirType::Ref { inner: ai, .. },
             ) => match (ei.as_ref(), ai.as_ref()) {
                 (HirType::Slice { elem: e1 }, HirType::Array { elem: e2, .. }) => {
-                    self.types_structurally_compatible(e1, e2)
+                    self.slice_elem_compatible(e1, e2)
                 }
                 (HirType::Slice { elem: e1 }, HirType::Tensor { elem: e2, .. })
                     if !matches!(e2.as_ref(), HirType::Trit2 | HirType::Bit1)
                         && !e1.is_quantum()
                         && !e2.is_quantum() =>
                 {
-                    self.types_structurally_compatible(e1, e2)
+                    self.slice_elem_compatible(e1, e2)
                 }
                 (
                     HirType::Slice { elem: e1 },
                     HirType::Ref { inner: ai2, .. } | HirType::MutRef { inner: ai2, .. },
                 ) if !e1.is_quantum() && !ai2.is_quantum() => match ai2.as_ref() {
                     HirType::Slice { elem: e2 } | HirType::RefSlice { elem: e2, .. } => {
-                        self.types_structurally_compatible(e1, e2)
+                        self.slice_elem_compatible(e1, e2)
                     }
                     _ => false,
                 },
                 (HirType::Slice { elem: e1 }, HirType::RefSlice { elem: e2, .. })
                     if !e1.is_quantum() && !e2.is_quantum() =>
                 {
-                    self.types_structurally_compatible(e1, e2)
+                    self.slice_elem_compatible(e1, e2)
                 }
                 _ => self.types_structurally_compatible(ei, ai),
             },
@@ -27319,26 +28371,26 @@ impl Checker {
                 HirType::MutRef { inner: ai, .. },
             ) if !ei.is_quantum() && !ai.is_quantum() => match (ei.as_ref(), ai.as_ref()) {
                 (HirType::Slice { elem: e1 }, HirType::Array { elem: e2, .. }) => {
-                    self.types_structurally_compatible(e1, e2)
+                    self.slice_elem_compatible(e1, e2)
                 }
                 (HirType::Slice { elem: e1 }, HirType::Tensor { elem: e2, .. })
                     if !matches!(e2.as_ref(), HirType::Trit2 | HirType::Bit1)
                         && !e1.is_quantum()
                         && !e2.is_quantum() =>
                 {
-                    self.types_structurally_compatible(e1, e2)
+                    self.slice_elem_compatible(e1, e2)
                 }
                 (
                     HirType::Slice { elem: e1 },
                     HirType::Ref { inner: ai2, .. } | HirType::MutRef { inner: ai2, .. },
                 ) => match ai2.as_ref() {
                     HirType::Slice { elem: e2 } | HirType::RefSlice { elem: e2, .. } => {
-                        self.types_structurally_compatible(e1, e2)
+                        self.slice_elem_compatible(e1, e2)
                     }
                     _ => false,
                 },
                 (HirType::Slice { elem: e1 }, HirType::RefSlice { elem: e2, .. }) => {
-                    self.types_structurally_compatible(e1, e2)
+                    self.slice_elem_compatible(e1, e2)
                 }
                 _ => self.types_structurally_compatible(ei, ai),
             },
@@ -27347,7 +28399,7 @@ impl Checker {
                 HirType::MutRef { inner: ai, .. },
             ) => match (ei.as_ref(), ai.as_ref()) {
                 (HirType::Slice { elem: e1 }, HirType::Array { elem: e2, .. }) => {
-                    self.types_structurally_compatible(e1, e2)
+                    self.slice_elem_compatible(e1, e2)
                 }
                 (HirType::Slice { elem: e1 }, HirType::MutRef { inner: ai2, .. }) => {
                     match ai2.as_ref() {
@@ -27356,7 +28408,7 @@ impl Checker {
                             elem: e2,
                             is_mut: true,
                             ..
-                        } => self.types_structurally_compatible(e1, e2),
+                        } => self.slice_elem_compatible(e1, e2),
                         _ => false,
                     }
                 }
@@ -27368,7 +28420,7 @@ impl Checker {
                         is_mut: true,
                         ..
                     },
-                ) => self.types_structurally_compatible(e1, e2),
+                ) => self.slice_elem_compatible(e1, e2),
                 _ => self.types_structurally_compatible(ei, ai),
             },
             (
@@ -27397,7 +28449,7 @@ impl Checker {
             (HirType::Slice { elem: ee }, HirType::Slice { elem: ae })
             | (HirType::Slice { elem: ee }, HirType::RefSlice { elem: ae, .. })
             | (HirType::RefSlice { elem: ee, .. }, HirType::Slice { elem: ae }) => {
-                self.types_structurally_compatible(ee, ae)
+                self.slice_elem_compatible(ee, ae)
             }
             (
                 HirType::RefSlice {
@@ -27410,11 +28462,11 @@ impl Checker {
                     is_mut: am,
                     ..
                 },
-            ) => (!*em || *am) && self.types_structurally_compatible(ee, ae),
+            ) => (!*em || *am) && self.slice_elem_compatible(ee, ae),
             (HirType::Ref { inner: ei, .. }, HirType::RefSlice { elem: ae, .. })
             | (HirType::Ref { inner: ei, .. }, HirType::Slice { elem: ae }) => {
                 match ei.as_ref() {
-                    HirType::Slice { elem: ee } => self.types_structurally_compatible(ee, ae),
+                    HirType::Slice { elem: ee } => self.slice_elem_compatible(ee, ae),
                     _ => false,
                 }
             }
@@ -27433,7 +28485,7 @@ impl Checker {
                             && !ee.is_quantum()
                             && !ae.is_quantum() =>
                     {
-                        self.types_structurally_compatible(ee, ae)
+                        self.slice_elem_compatible(ee, ae)
                     }
                     _ => false,
                 }
@@ -27443,11 +28495,11 @@ impl Checker {
                     && !ee.is_quantum()
                     && !ae.is_quantum() =>
             {
-                self.types_structurally_compatible(ee, ae)
+                self.slice_elem_compatible(ee, ae)
             }
             (HirType::Slice { elem: ee }, HirType::Ref { inner: ai, .. }) => match ai.as_ref() {
                 HirType::Slice { elem: ae } | HirType::Array { elem: ae, .. } => {
-                    self.types_structurally_compatible(ee, ae)
+                    self.slice_elem_compatible(ee, ae)
                 }
                 _ => false,
             },
@@ -27459,13 +28511,13 @@ impl Checker {
                     ..
                 },
             ) => match ei.as_ref() {
-                HirType::Slice { elem: ee } => self.types_structurally_compatible(ee, ae),
+                HirType::Slice { elem: ee } => self.slice_elem_compatible(ee, ae),
                 _ => false,
             },
             (HirType::RefSlice { elem: ee, is_mut: false, .. }, HirType::Ref { inner: ai, .. }) => {
                 match ai.as_ref() {
                     HirType::Slice { elem: ae } | HirType::Array { elem: ae, .. } => {
-                        self.types_structurally_compatible(ee, ae)
+                        self.slice_elem_compatible(ee, ae)
                     }
                     _ => false,
                 }
@@ -27473,7 +28525,7 @@ impl Checker {
             (HirType::RefSlice { elem: ee, .. }, HirType::MutRef { inner: ai, .. }) => {
                 match ai.as_ref() {
                     HirType::Slice { elem: ae } | HirType::Array { elem: ae, .. } => {
-                        self.types_structurally_compatible(ee, ae)
+                        self.slice_elem_compatible(ee, ae)
                     }
                     _ => false,
                 }
@@ -27768,7 +28820,11 @@ impl Checker {
         if !self.types_structurally_compatible(&expected, &actual) {
             self.diag(
                 "E_TYPE_MISMATCH",
-                format!("type mismatch: expected `{expected}`, got `{actual}`{}", bridge(&expected, &actual)),
+                format!(
+                    "type mismatch: expected `{expected}`, got `{actual}`{}{}",
+                    bridge(&expected, &actual),
+                    list_input(&expected, &actual)
+                ),
                 span,
                 Some(node_id),
             );
@@ -31558,7 +32614,12 @@ fn ok(a: tensor<u8>[0], b: tensor<u8>[0], sl: &[u8], msl: &mut [u8], s: str) -> 
             "E_TYPE_MISMATCH"
         ));
         assert!(has_code(
-            check("fn bad(t: tensor<u8>[4]) { let _s: str = t }"),
+            check("fn bad(t: tensor<i64>[4]) { let _s: str = t }"),
+            "E_TYPE_MISMATCH"
+        ));
+        // Bytes the program holds are text, and `str` holds any text (own_texts.rs in the parser).
+        assert!(!has_code(
+            check("fn fine(t: tensor<u8>[4]) { let _s: str = t }"),
             "E_TYPE_MISMATCH"
         ));
     }
@@ -36483,6 +37544,22 @@ fn main() -> i32 { 0 }
     }
 
     #[test]
+    fn origin_tensor_id_as_flat_alias_rejected() {
+        let src = r#"
+fn id<T>(x: T) -> T { x }
+pub fn main() -> i32 {
+  let mut t = tensor<i64>[1000](5i64)
+  let k = id(t.as_flat())
+  t = tensor<i64>[1000](7i64)
+  let u = tensor<i64>[1000](8i64)
+  print_i64(k[0usize] + u[0usize])
+  0i32
+}
+"#;
+        assert!(has_code(check(src), "E_BORROW_ALIAS"));
+    }
+
+    #[test]
     fn same_call_ref_and_move_rejected() {
         let ref_and_whole = r#"
 use std::collections::VecI64;
@@ -36553,6 +37630,23 @@ pub fn main() -> i32 {
   let r = &b
   drop_b(b)
   print_i64(r.v.data[0usize])
+  0i32
+}
+"#;
+        assert!(has_code(check(src), "E_BORROW_ALIAS"));
+    }
+
+    #[test]
+    fn index_view_then_free_in_index_rejected() {
+        let src = r#"
+struct V { data: tensor<i64>[4], n: i64 }
+impl V {
+  fn as_slice(&self) -> &[i64] { &self.data.as_flat()[0..self.n] }
+}
+fn drop_v(v: V) -> i64 { let _ = v.data; 0i64 }
+pub fn main() -> i32 {
+  let v = V(tensor<i64>[4](1i64), 1i64)
+  print_i64(v.as_slice()[drop_v(v) as usize])
   0i32
 }
 "#;
@@ -36829,6 +37923,53 @@ pub fn main() -> i32 {
         assert!(has_code(check("struct H { v: tensor<i64>[2] }\nstruct W { items: [H; 2] }\npub fn main() -> i32 { let mut w = W { items: [H { v: tensor<i64>[2](1) }, H { v: tensor<i64>[2](2) }] }\n let a = w.items[0].v\n let _ = a[0]\n w.items[1].v = tensor<i64>[2](9)\n let _ = w.items[0].v[0]\n 0i32 }"), "E_USE_AFTER_MOVE"));
     }
 
+
+    #[test]
+    fn holder_borrow_then_move_emits_borrow_alias() {
+        let bad = r#"
+aff struct Buf { x: i64 }
+aff struct Holder { s: &[i64], b: Buf }
+fn drop_holder(h: Holder) -> i64 { h.b.x }
+pub fn main() -> i32 {
+    let a = [5i64, 6i64];
+    let h = Holder(&a[0..2], Buf(1i64));
+    let r = &h;
+    drop_holder(h);
+    let _ = r.b.x;
+    0i32
+}
+"#;
+        let errs = check(bad).unwrap_err();
+        let codes: Vec<_> = errs.iter().map(|d| d.code.as_str()).collect();
+        assert!(
+            codes.contains(&"E_BORROW_ALIAS"),
+            "expected E_BORROW_ALIAS when moving borrowed holder struct, got {:?}",
+            errs
+        );
+
+        let good = r#"
+aff struct Buf { x: i64 }
+aff struct Holder { s: &[i64], b: Buf }
+fn drop_holder(h: Holder) -> i64 { h.b.x }
+pub fn main() -> i32 {
+    let a = [5i64, 6i64];
+    let h = Holder(&a[0..2], Buf(1i64));
+    {
+        let r = &h;
+        let _ = r.b.x;
+    }
+    drop_holder(h);
+    0i32
+}
+"#;
+        let res = check(good);
+        assert!(
+            res.is_ok(),
+            "expected non-overlapping borrow of holder before move to pass, got {:?}",
+            res.err()
+        );
+    }
+
     #[test]
     fn option_unwrap_move_and_ref_refused() {
         for (name, src) in [
@@ -37070,4 +38211,190 @@ pub fn main() -> i32 {
         }
     }
 
+
+    #[test]
+    fn test_borrow_alias_self_store_as_flat_id_and_block_move() {
+        let origin_tensor = r#"
+fn id<T>(x: T) -> T { x }
+pub fn f() -> i64 {
+  let mut t = tensor<i64>[4](5i64)
+  let k = id(t.as_flat())
+  t = tensor<i64>[4](7i64)
+  k[0usize]
+}
+"#;
+        assert!(has_code(check(origin_tensor), "E_BORROW_ALIAS"));
+
+        let generic_slot = r#"
+struct V { data: tensor<i64>[0] }
+impl V {
+  fn view(&self) -> &[i64] { self.data.as_flat() }
+  fn mutate(&mut self) { }
+}
+fn put<T>(slot: &mut T, x: T) { *slot = x }
+pub fn f(mut v: V) -> i64 {
+  let c = [1i64; 4]
+  let mut p = &c[0usize..4usize]
+  put(&mut p, v.view())
+  v.mutate()
+  p[0usize]
+}
+"#;
+        assert!(has_code(check(generic_slot), "E_BORROW_ALIAS"));
+
+        let region_slot = r#"
+struct V { data: tensor<i64>[0] }
+impl V {
+  fn view(&self) -> &[i64] { self.data.as_flat() }
+  fn mutate(&mut self) { }
+}
+struct H { p: &[i64] }
+fn put<@r>(h: &mut H@r, x: &[i64]@r) { h.p = x }
+pub fn f(mut v: V) -> i64 {
+  let c = [1i64; 4]
+  let mut h = H(&c[0usize..4usize])
+  put(&mut h, v.view())
+  v.mutate()
+  h.p[0usize]
+}
+"#;
+        assert!(has_code(check(region_slot), "E_BORROW_ALIAS"));
+
+        let self_free = r#"
+struct V { data: tensor<i64>[0] }
+impl V {
+  fn view(&self) -> &[i64] { self.data.as_flat() }
+  fn mutate(&mut self) { }
+}
+struct H { v: V, p: &[i64] }
+pub fn f(v: V) -> i64 {
+  let c = [1i64; 4]
+  let mut h = H(v, &c[0usize..4usize])
+  h.p = h.v.view()
+  h.v.mutate()
+  h.p[0usize]
+}
+"#;
+        assert!(has_code(check(self_free), "E_BORROW_ALIAS"));
+
+        let block_move = r#"
+struct V { data: tensor<i64>[0] }
+impl V { fn view(&self) -> &[i64] { self.data.as_flat() } }
+fn drop_v(v: V) -> i64 { 0i64 }
+fn first(s: &[i64], k: i64) -> i64 { s[0usize] + k }
+pub fn f(v: V) -> i64 { first(v.view(), { let k = drop_v(v); k }) }
+"#;
+        assert!(has_code(check(block_move), "E_BORROW_ALIAS"));
+    }
+
+    #[test]
+    fn test_map_h5_self_free_alias() {
+        let stub = "struct VecI64 { t: tensor<i64>[0], p: [i64; 1] }\n                    impl VecI64 { fn new() -> VecI64 { VecI64(tensor<i64>[0](0i64), [0i64; 1]) }                     fn push(&mut self, x: i64) {}                     fn free(self) {}                     fn as_slice(&self) -> &[i64] { &self.p[0usize..1usize] } }\n";
+        let r_bad = check(&format!(
+            "{stub}struct H {{ v: VecI64, p: &[i64] }}\n             pub fn main() -> i32 {{ let c = [1i64; 4]\n               let mut w = VecI64::new()\n               w.push(3i64)\n               let mut h = H(w, &c[0usize..4usize])\n               h.p = h.v.as_slice()\n               h.v.free()\n               print_i64(h.p[0])\n               0i32 }}"
+        ));
+        assert!(
+            has_code(r_bad.clone(), "E_BORROW_ALIAS"),
+            "h.p = h.v.as_slice(); h.v.free() must emit E_BORROW_ALIAS, got: {:?}",
+            r_bad.err()
+        );
+        let r_ok = check(&format!(
+            "{stub}struct H {{ v: VecI64, p: &[i64] }}\n             pub fn main() -> i32 {{ let c = [1i64; 4]\n               let mut w = VecI64::new()\n               w.push(3i64)\n               let mut h = H(w, &c[0usize..4usize])\n               h.p = &c[0usize..4usize]\n               h.v.free()\n               print_i64(h.p[0])\n               0i32 }}"
+        ));
+        assert!(
+            !has_code(r_ok, "E_BORROW_ALIAS"),
+            "h.p borrowing unrelated array c while h.v.free() runs must stay allowed"
+        );
+    }
+
+    #[test]
+    fn test_vec_i64_len_field_read_allowed_while_map_len_refused() {
+        let ok_src = r#"
+pub struct VecI64 { pub data: tensor<i64>[0], pub n: usize, pub cap: usize }
+fn last(v: &VecI64) -> usize { v.len }
+fn own_len(v: VecI64) -> usize { v.len }
+"#;
+        check(ok_src).expect("VecI64 .len field read on owned and &VecI64 must pass");
+
+        let bad_map = r#"
+pub struct StrMapI64 { pub n: usize }
+fn bad(m: &StrMapI64) -> usize { m.len }
+"#;
+        assert!(has_code(check(bad_map), "E_UNKNOWN_FIELD"));
+    }
+
+    #[test]
+    fn test_as_ptr_builtin_and_extern_link_name_unsafe_gate() {
+        let bad = r#"
+#link_name("strlen")
+extern "C" fn c_strlen(p: *u8) -> usize
+
+pub fn main() -> i32 {
+  let a: [u8; 4] = [97u8, 98u8, 99u8, 0u8]
+  let n = c_strlen(a.as_ptr())
+  print_i64(n as i64)
+  0i32
+}
+"#;
+        let r_bad = check(bad);
+        assert!(
+            has_code(r_bad.clone(), "E_UNSAFE_REQUIRED"),
+            "extern #link_name call outside unsafe must emit E_UNSAFE_REQUIRED, got: {:?}",
+            r_bad.err()
+        );
+
+        let ok = r#"
+#link_name("strlen")
+extern "C" fn c_strlen(p: *u8) -> usize
+
+pub fn main() -> i32 {
+  let a: [u8; 4] = [97u8, 98u8, 99u8, 0u8]
+  let s: &[u8] = &a[0usize..4usize]
+  let _p2: *u8 = s.as_ptr()
+  let n = unsafe { c_strlen(a.as_ptr()) }
+  print_i64(n as i64)
+  0i32
+}
+"#;
+        let r_ok = check(ok);
+        assert!(
+            r_ok.is_ok(),
+            "a.as_ptr(), s.as_ptr(), and unsafe extern call must typecheck, got: {:?}",
+            r_ok.err()
+        );
+    }
+
+    #[test]
+    fn test_direct_mut_subslice_arg_allows_call_but_refuses_option() {
+        let ok = r#"
+fn zero(s: &mut [i32]) -> () { s.fill(0i32) }
+pub fn main() -> i32 {
+  region r {
+    let mut a = alloc<i32>(8usize) in r
+    zero(a[0usize..2usize])
+  }
+  0i32
+}
+"#;
+        let r_ok = check(ok);
+        assert!(r_ok.is_ok(), "direct mutable subslice to &mut [i32] must pass, got: {:?}", r_ok.err());
+
+        let bad_opt = r#"
+fn poke(h: Option<&mut [i32]>) -> bool { match h { Some(p) => { p[1usize] = 2i32
+  true }, None => false } }
+pub fn main() -> i32 {
+  let mut a: [i32; 8] = [1i32; 8]
+  if poke(Some(a[0usize..8usize])) { print_i64(0i64) }
+  0i32
+}
+"#;
+        assert!(has_code(check(bad_opt), "E_TYPE_MISMATCH"));
+
+        let bad_ro = r#"
+fn f(s: &mut [u8]) {}
+fn g(ro: &[u8]) { f(ro[0usize..2usize]) }
+pub fn main() -> i32 { 0i32 }
+"#;
+        assert!(has_code(check(bad_ro), "E_IMMUT_BORROW"));
+    }
 }

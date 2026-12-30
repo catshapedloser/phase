@@ -820,6 +820,7 @@ fn explain_parse_error(code: &str, message: &str) -> Option<String> {
         "E_FORMAT_EXPR" => "an expression embedded inside `{...}` in an interpolated string failed to lex or parse",
         "E_PARSE_PATTERN" => "the token here cannot begin a valid match or let-binding pattern",
         "E_PARSE_STMT" => "the token here cannot begin a valid statement inside a block",
+        "E_LIST_TYPE" => "a list that grows and an array of a fixed length are two different types here",
         "E_PARSE_UNEXPECTED" => "this token does not fit the active grammar production at this position",
         _ if message.contains("expected '}'") => "an opening `{` block or struct literal is missing its matching closing `}`",
         _ if message.contains("expected ')'") => "an opening `(` call, parameter list, or grouped expression is missing its matching `)`",
@@ -1178,7 +1179,33 @@ fn rust_macro_bang_fix(src: &str, span: DiagSpan) -> Option<(usize, usize, Strin
     }
 }
 
+/// `[str]` and `Vec<str>` are `List<str>`, whatever is in them. `String` is `str`.
+fn list_type_fix(src: &Source, code: &str, message: &str, span: DiagSpan) -> Vec<DiagEdit> {
+    if code != "E_LIST_TYPE" && !(code == "E_UNKNOWN_TYPE" && message.contains("; write `")) {
+        return Vec::new();
+    }
+    let Some(text) = src.get(span.start as usize..span.end as usize).map(str::trim) else { return Vec::new() };
+    let inside = |open: char, close: char| Some(text[text.find(open)? + 1..].strip_suffix(close)?.trim());
+    let list = if code == "E_LIST_TYPE" { inside('[', ']') } else { inside('<', '>') };
+    let replacement = match list {
+        Some(one) => format!("List<{one}>"),
+        None if code == "E_UNKNOWN_TYPE" => "str".to_string(),
+        None => return Vec::new(),
+    };
+    vec![DiagEdit {
+        start: span.start,
+        end: span.end,
+        description: format!("write `{replacement}`"),
+        replacement,
+        applicability: FixApplicability::MachineApplicable,
+    }]
+}
+
 fn build_edits_for_parse(src: &Source, code: &str, message: &str, span: DiagSpan) -> Vec<DiagEdit> {
+    let list = list_type_fix(src, code, message, span);
+    if !list.is_empty() {
+        return list;
+    }
     let start = (span.start as usize).min(src.len());
     if code == "E_PARSE_SEMI" {
         if is_vec_macro_bang(src, span) {
@@ -3838,6 +3865,10 @@ fn print_str_typed_callee_fix(
 }
 
 fn build_edits_for_hir(src: &Source, code: &str, message: &str, span: DiagSpan) -> Vec<DiagEdit> {
+    let list = list_type_fix(src, code, message, span);
+    if !list.is_empty() {
+        return list;
+    }
     let start = (span.start as usize).min(src.len());
     let end = (span.end as usize).min(src.len());
     match code {
@@ -5637,10 +5668,12 @@ fn suggest_hir_fix(code: &str, message: &str) -> Option<String> {
                 && (message.contains("`str`") || message.contains("`Str`"))
             {
                 Some("strings do not have a `.split()` method; scan bytes with `str_byte(s, i)` or use `split_lines` / `split_ws` from `std`".to_string())
+            } else if message.contains("write `&mut List<") {
+                Some("make the input `&mut List<..>`, and hand over a list that grows: `add(&mut xs)`".to_string())
             } else if message.contains("`push`")
                 && (message.contains("`[") || message.contains("Array {"))
             {
-                Some("fixed-size arrays cannot grow with `.push()`; use a fixed-capacity buffer with an index counter or `alloc<T>(n) in r`".to_string())
+                Some("fixed-size arrays cannot grow with `.push()`; start with `let mut xs = []`, or use a fixed-capacity buffer with an index counter or `alloc<T>(n) in r`".to_string())
             } else {
                 Some("use a valid built-in method for the receiver type or a declared callable struct field".to_string())
             }

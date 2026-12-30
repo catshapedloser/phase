@@ -144,7 +144,8 @@ fn a_wrong_kind_says_what_to_write() {
     for (src, want) in [
         ("let mut xs = []\nxs.push(\"a\")\nxs.push(1)\n", "`format(\"{n}\")` makes a text"),
         ("let mut m = map()\nm[3] = 1\n", "`format(\"{n}\")` makes a text"),
-        ("let mut m = map()\nm[\"a\"] = \"x\"\n", "`int(&t)`"),
+        ("let mut m = map()\nm[\"a\"] = \"x\"\nm[\"b\"] = 1\n", "`format(\"{n}\")` makes a text"),
+        ("let mut m = map()\nm[\"b\"] = 1\nlet n: i64 = \"x\"\n", "`int(&t)`"),
         ("let mut xs = []\nlet n = 3\nxs.push(n)\nxs.push(2.5)\n", "`n as f64`"),
         ("let mut xs = []\nxs.push(1)\nxs[-1] = 5\n", "`xs[xs.len() - 1]`"),
         ("let mut xs = []\nxs.push(true)\n", "a growing list can hold numbers or texts"),

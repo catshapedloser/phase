@@ -417,7 +417,7 @@ fn zigzag_enc32(v: i32) -> u32 {
 }
 
 fn zigzag_dec32(u: u32) -> i32 {
-  ((u >> 1u32) ^ (0u32 - (u & 1u32))) as i32
+  ((u >> 1u32) ^ wrapping_sub(0u32, u & 1u32)) as i32
 }
 
 fn zigzag_enc64(v: i64) -> u64 {
@@ -425,7 +425,7 @@ fn zigzag_enc64(v: i64) -> u64 {
 }
 
 fn zigzag_dec64(u: u64) -> i64 {
-  ((u >> 1u64) ^ (0u64 - (u & 1u64))) as i64
+  ((u >> 1u64) ^ wrapping_sub(0u64, u & 1u64)) as i64
 }
 
 fn pb_varint_len(v0: u64) -> usize {

@@ -164,6 +164,7 @@ struct MigratedModule {
     needs_py_ipow: bool,
     needs_py_fminmax: bool,
     needs_py_id_i64: bool,
+    needs_py_str_helpers: bool,
     needs_c_le_helpers: bool,
     rust_option_types: BTreeSet<String>,
     needs_rust_utf8_iter: bool,
@@ -177,6 +178,7 @@ struct PyHelpersNeeded {
     ipow: bool,
     fminmax: bool,
     id_i64: bool,
+    str_helpers: bool,
 }
 
 fn strip_c_like_comments(src: &str) -> String {
@@ -4903,6 +4905,22 @@ fn cpp_priority_queue_commands(
                 return None;
             }
             if pops { &mut pop } else { &mut top }
+        } else if t.eat(&format!("if ( ! {q} . empty ( ) )")) {
+            let inner = t.eat("{");
+            t.print_call(q, "top")?;
+            let pops = t.eat(&format!("{q} . pop ( ) ;"));
+            if inner {
+                t.need("}")?;
+            } else if pops {
+                return None;
+            }
+            if t.eat("else") {
+                return None;
+            }
+            if *empty_msg.get_or_insert_with(String::new) != "" {
+                return None;
+            }
+            if pops { &mut pop } else { &mut top }
         } else if t.eat(&format!("cout < < {q} . size ( )")) {
             t.newline()?;
             t.need(";")?;
@@ -5139,6 +5157,7 @@ fn try_parse_cpp_priority_queue_cli(src: &str) -> Option<MigratedModule> {
             needs_py_ipow: false,
             needs_py_fminmax: false,
             needs_py_id_i64: false,
+        needs_py_str_helpers: false,
             needs_c_le_helpers: false,
             rust_option_types: BTreeSet::new(),
             needs_rust_utf8_iter: false,
@@ -5316,7 +5335,7 @@ fn try_parse_cpp_priority_queue_cli(src: &str) -> Option<MigratedModule> {
                 "          }".into(),
                 "        } else { eprintln(\"this program keeps at most 131072 numbers in its queue\"); return 1i32 }".into(),
                 "      } else if __cpp_pq_eq_lit(buf, cs, cl, pop_cmd) {".into(),
-                "        if hlen == 0usize { let _w = __cpp_pq_write_str(empty_msg) } else {".into(),
+                "        if hlen == 0usize { if empty_msg.len() > 0usize { let _w = __cpp_pq_write_str(empty_msg) } } else {".into(),
                 "          let _w = __cpp_pq_write_i64(heap[0usize])".into(),
                 "          hlen = hlen - 1usize".into(),
                 "          if hlen > 0usize {".into(),
@@ -5335,7 +5354,7 @@ fn try_parse_cpp_priority_queue_cli(src: &str) -> Option<MigratedModule> {
                 "          }".into(),
                 "        }".into(),
                 "      } else if top_cmd.len() > 0usize && __cpp_pq_eq_lit(buf, cs, cl, top_cmd) {".into(),
-                "        if hlen == 0usize { let _w = __cpp_pq_write_str(empty_msg) } else { let _w = __cpp_pq_write_i64(heap[0usize]) }".into(),
+                "        if hlen == 0usize { if empty_msg.len() > 0usize { let _w = __cpp_pq_write_str(empty_msg) } } else { let _w = __cpp_pq_write_i64(heap[0usize]) }".into(),
                 "      } else if size_cmd.len() > 0usize && __cpp_pq_eq_lit(buf, cs, cl, size_cmd) {".into(),
                 "        let _w = __cpp_pq_write_i64(hlen as i64)".into(),
                 "      }".into(),
@@ -5371,6 +5390,7 @@ fn try_parse_cpp_priority_queue_cli(src: &str) -> Option<MigratedModule> {
         needs_py_ipow: false,
         needs_py_fminmax: false,
         needs_py_id_i64: false,
+        needs_py_str_helpers: false,
         needs_c_le_helpers: false,
         rust_option_types: BTreeSet::new(),
         needs_rust_utf8_iter: false,
@@ -5621,6 +5641,7 @@ fn parse_c_or_cpp_module(src: &str, lang: SrcLang) -> Result<MigratedModule, Str
         needs_py_ipow: false,
         needs_py_fminmax: false,
         needs_py_id_i64: false,
+        needs_py_str_helpers: false,
         needs_c_le_helpers,
         rust_option_types: BTreeSet::new(),
         needs_rust_utf8_iter: false,
@@ -7132,6 +7153,7 @@ fn parse_rust_module(src: &str) -> Result<MigratedModule, String> {
         needs_py_ipow: false,
         needs_py_fminmax: false,
         needs_py_id_i64: false,
+        needs_py_str_helpers: false,
         needs_c_le_helpers: false,
         rust_option_types,
         needs_rust_utf8_iter,
@@ -7807,13 +7829,7 @@ fn translate_py_expr_full(
     if s.is_empty() {
         return s;
     }
-    // Lower zero-arg Python string whitespace methods to Phase Bytes auto-prelude methods.
-    if !s.contains('"') && (s.contains(".strip()") || s.contains(".lstrip()") || s.contains(".rstrip()")) {
-        s = s
-            .replace(".strip()", ".trim()")
-            .replace(".lstrip()", ".trim_start()")
-            .replace(".rstrip()", ".trim_end()");
-    }
+
     // Strip matching outer parens and translate recursively (preserving tuple commas)
     if s.starts_with('(') && s.ends_with(')') {
         if find_matching_delim(&s, 0, '(', ')') == Some(s.len() - 1) {
@@ -8142,6 +8158,54 @@ fn translate_py_expr_full(
             let arg = s[lp + 1..rp].trim().to_string();
             s.replace_range(pos..=rp, &format!("({arg}.len as i64)"));
         } else {
+            break;
+        }
+    }
+    // Zero-arg Python string methods: `<expr>.strip()/.lstrip()/.rstrip()/.lower()/.upper()` -> self-contained pure-Phase helpers
+    loop {
+        let mut changed = false;
+        for (py_meth, ph_fn) in [
+            (".strip()", "__py_trim"),
+            (".lstrip()", "__py_lstrip"),
+            (".rstrip()", "__py_rstrip"),
+            (".lower()", "__py_lower"),
+            (".upper()", "__py_upper"),
+        ] {
+            if let Some(pos) = s.find(py_meth) {
+                let mut start = pos;
+                let sb = s.as_bytes();
+                if start > 0 && sb[start - 1] == b')' {
+                    let mut depth = 0i32;
+                    let mut k = start;
+                    while k > 0 {
+                        k -= 1;
+                        if sb[k] == b')' { depth += 1; }
+                        else if sb[k] == b'(' {
+                            depth -= 1;
+                            if depth == 0 {
+                                start = k;
+                                while start > 0 && (sb[start - 1].is_ascii_alphanumeric() || sb[start - 1] == b'_' || sb[start - 1] == b'.') {
+                                    start -= 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    while start > 0 && (sb[start - 1].is_ascii_alphanumeric() || sb[start - 1] == b'_' || sb[start - 1] == b'.') {
+                        start -= 1;
+                    }
+                }
+                if start < pos {
+                    let recv = s[start..pos].trim().to_string();
+                    s.replace_range(start..pos + py_meth.len(), &format!("{ph_fn}({recv})"));
+                    helpers.str_helpers = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
             break;
         }
     }
@@ -8895,6 +8959,142 @@ fn split_top_level_logical_py(s: &str) -> Option<(usize, &'static str)> {
         return Some((p, "and"));
     }
     None
+}
+
+fn find_top_level_str(s: &str, needle: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && s[i..].starts_with(needle) => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn try_lower_py_join_genexpr(
+    code: &str,
+    pad: &str,
+    uid: usize,
+    helpers: &mut PyHelpersNeeded,
+    byte_slice_vars: &BTreeSet<String>,
+    byte_vars: &BTreeSet<String>,
+    int_vars: &BTreeSet<String>,
+    declared: &mut BTreeSet<String>,
+    float_ctx: bool,
+) -> Option<Vec<String>> {
+    let eq_pos = find_top_level_str(code, "=")?;
+    let prev_b = eq_pos.checked_sub(1).and_then(|i| code.as_bytes().get(i).copied());
+    let next_b = code.as_bytes().get(eq_pos + 1).copied();
+    if matches!(prev_b, Some(b'!' | b'<' | b'>' | b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'))
+        || next_b == Some(b'=')
+    {
+        return None;
+    }
+    let lhs = code[..eq_pos].trim();
+    if lhs.is_empty()
+        || !lhs
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || lhs.chars().next()?.is_ascii_digit()
+    {
+        return None;
+    }
+    let rhs = code[eq_pos + 1..].trim();
+    let join_pos = find_top_level_str(rhs, ".join(")?;
+    if !rhs.ends_with(')') {
+        return None;
+    }
+    let open_idx = join_pos + ".join".len();
+    if find_matching_delim(rhs, open_idx, '(', ')') != Some(rhs.len() - 1) {
+        return None;
+    }
+    let sep_raw = rhs[..join_pos].trim();
+    let mut inner = rhs[open_idx + 1..rhs.len() - 1].trim();
+    while inner.starts_with('(')
+        && inner.ends_with(')')
+        && find_matching_delim(inner, 0, '(', ')') == Some(inner.len() - 1)
+    {
+        inner = inner[1..inner.len() - 1].trim();
+    }
+    let for_pos = find_top_level_kw(inner, "for")?;
+    let elem_raw = inner[..for_pos].trim();
+    let after_for = inner[for_pos + 3..].trim();
+    let in_pos = find_top_level_kw(after_for, "in")?;
+    let var_raw = after_for[..in_pos].trim();
+    let after_in = after_for[in_pos + 2..].trim();
+    if elem_raw.is_empty() || var_raw.is_empty() || after_in.is_empty() {
+        return None;
+    }
+    if !var_raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let (iter_raw, cond_raw) = if let Some(if_pos) = find_top_level_kw(after_in, "if") {
+        (after_in[..if_pos].trim(), Some(after_in[if_pos + 2..].trim()))
+    } else {
+        (after_in, None)
+    };
+    let sep = translate_py_expr_full(sep_raw, helpers, byte_slice_vars, byte_vars, int_vars, float_ctx);
+    let elem = translate_py_expr_full(elem_raw, helpers, byte_slice_vars, byte_vars, int_vars, float_ctx);
+    let iter = translate_py_expr_full(iter_raw, helpers, byte_slice_vars, byte_vars, int_vars, float_ctx);
+    let cond = cond_raw.map(|c| {
+        translate_py_expr_full(c, helpers, byte_slice_vars, byte_vars, int_vars, float_ctx)
+    });
+    let mut lines = Vec::new();
+    lines.push(format!("{pad}let __mig_sep_{uid} = {sep}"));
+    lines.push(format!("{pad}let mut __mig_join_first_{uid}: bool = true"));
+    lines.push(format!("{pad}let mut __mig_join_out_{uid} = tensor<u8>[0](0)"));
+    lines.push(format!("{pad}for {var_raw} in {iter} {{"));
+    let inner_pad = if let Some(c) = cond {
+        lines.push(format!("{pad}  if {c} {{"));
+        format!("{pad}    ")
+    } else {
+        format!("{pad}  ")
+    };
+    lines.push(format!("{inner_pad}if !__mig_join_first_{uid} {{"));
+    lines.push(format!(
+        "{inner_pad}  __mig_join_out_{uid} = format(\"{{__mig_join_out_{uid}}}{{__mig_sep_{uid}}}\")"
+    ));
+    lines.push(format!("{inner_pad}}}"));
+    lines.push(format!("{inner_pad}__mig_join_first_{uid} = false"));
+    lines.push(format!("{inner_pad}let __mig_item_{uid} = {elem}"));
+    lines.push(format!(
+        "{inner_pad}__mig_join_out_{uid} = format(\"{{__mig_join_out_{uid}}}{{__mig_item_{uid}}}\")"
+    ));
+    if cond_raw.is_some() {
+        lines.push(format!("{pad}  }}"));
+    }
+    lines.push(format!("{pad}}}"));
+    if declared.contains(lhs) {
+        lines.push(format!("{pad}{lhs} = __mig_join_out_{uid}"));
+    } else {
+        declared.insert(lhs.to_string());
+        lines.push(format!("{pad}let mut {lhs} = __mig_join_out_{uid}"));
+    }
+    Some(lines)
 }
 
 fn try_lower_py_list_append_or_pop(
@@ -10052,6 +10252,7 @@ fn try_parse_py_top_level_wordcount(src: &str) -> Option<MigratedModule> {
         needs_py_ipow: false,
         needs_py_fminmax: false,
         needs_py_id_i64: false,
+        needs_py_str_helpers: false,
         needs_c_le_helpers: false,
         rust_option_types: BTreeSet::new(),
         needs_rust_utf8_iter: false,
@@ -10065,6 +10266,9 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
     let mut py_aliases: Vec<(String, String)> = Vec::new();
     let mut raw_fns: Vec<PyRawFn> = Vec::new();
     let mut py_helpers = PyHelpersNeeded::default();
+    let mut cur_class: Option<String> = None;
+    let mut py_class_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut fn_owner_class: BTreeMap<String, String> = BTreeMap::new();
     let lines: Vec<&str> = src.lines().collect();
     let mut i = 0usize;
 
@@ -10072,6 +10276,23 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
         let raw_line = lines[i];
         let trimmed = raw_line.trim();
         let col0 = !raw_line.starts_with(' ') && !raw_line.starts_with('\t');
+        if col0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some(rest) = trimmed.strip_prefix("class ") {
+                let cname: String = rest
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if is_py_ident(&cname) {
+                    py_class_fields.entry(cname.clone()).or_default();
+                    cur_class = Some(cname);
+                }
+                i += 1;
+                continue;
+            } else if !trimmed.starts_with("def ") && !trimmed.starts_with('@') {
+                cur_class = None;
+            }
+        }
         if col0
             && !trimmed.starts_with("def ")
             && !trimmed.starts_with("class ")
@@ -10215,6 +10436,32 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
                     }
                     i += 1;
                 }
+                if let Some(ref cname) = cur_class {
+                    if raw_params.first().is_some_and(|p| p.name == "self") {
+                        fn_owner_class.insert(fname.clone(), cname.clone());
+                        let fset = py_class_fields.entry(cname.clone()).or_default();
+                        for (_, c) in &raw_body {
+                            let mut from = 0usize;
+                            while let Some(rel) = c[from..].find("self.") {
+                                let pos = from + rel;
+                                let prev_ok = pos == 0
+                                    || !(c.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                                        || c.as_bytes()[pos - 1] == b'_');
+                                if prev_ok {
+                                    let field: String = c[pos + 5..]
+                                        .chars()
+                                        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                                        .collect();
+                                    let after = c[pos + 5 + field.len()..].trim_start();
+                                    if is_py_ident(&field) && !after.starts_with('(') {
+                                        fset.insert(field);
+                                    }
+                                }
+                                from = pos + 5;
+                            }
+                        }
+                    }
+                }
                 raw_fns.push(PyRawFn {
                     fname,
                     raw_params,
@@ -10232,7 +10479,7 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
     // Pass 1: infer signatures for every function.
     let mut fn_sigs: BTreeMap<String, PyFnSig> = BTreeMap::new();
     for rf in &raw_fns {
-        let sig = infer_py_fn_sig(
+        let mut sig = infer_py_fn_sig(
             &rf.raw_params,
             &rf.raw_body,
             rf.has_ret_annot,
@@ -10240,6 +10487,19 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
             &known_structs,
             &py_consts,
         );
+        if let Some(cname) = fn_owner_class.get(&rf.fname) {
+            if let Some(p0) = sig.params.first_mut() {
+                if p0.0 == "self" {
+                    p0.1 = MType::Ref {
+                        is_mut: true,
+                        elem: Box::new(MType::Struct(cname.clone())),
+                    };
+                }
+            }
+            if !rf.has_ret_annot && !py_body_has_value_return(&rf.raw_body) {
+                sig.ret_ty = MType::Void;
+            }
+        }
         fn_sigs.insert(rf.fname.clone(), sig);
     }
     // Pass 1b: propagate optional `= None` kinds across forwarding callers (e.g. wrapper passes `hi` to callee).
@@ -10527,6 +10787,39 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
             }
             if code.starts_with("raise ") {
                 body_lines.push(format!("{pad}assert(false)"));
+                continue;
+            }
+            if let Some(assert_rest) = code.strip_prefix("assert ") {
+                let cond_raw = split_top_level_commas(assert_rest.trim())
+                    .into_iter()
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !cond_raw.is_empty() {
+                    let cond = translate_py_expr_full(
+                        cond_raw,
+                        &mut py_helpers,
+                        &byte_slice_vars,
+                        &byte_vars,
+                        &int_vars,
+                        ret_ty == MType::F64,
+                    );
+                    body_lines.push(format!("{pad}assert({cond})"));
+                    continue;
+                }
+            }
+            if let Some(join_lines) = try_lower_py_join_genexpr(
+                code,
+                &pad,
+                body_lines.len(),
+                &mut py_helpers,
+                &byte_slice_vars,
+                &byte_vars,
+                &int_vars,
+                &mut declared,
+                ret_ty == MType::F64,
+            ) {
+                body_lines.extend(join_lines);
                 continue;
             }
             if let Some(ins_lines) = try_lower_py_list_insert(
@@ -11070,9 +11363,17 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
         }
         return Err("no migratable Python `def` functions found".into());
     }
+    let structs: Vec<MigratedStruct> = py_class_fields
+        .into_iter()
+        .filter(|(_, fs)| !fs.is_empty())
+        .map(|(name, fs)| MigratedStruct {
+            name,
+            fields: fs.into_iter().map(|f| (f, MType::F64)).collect(),
+        })
+        .collect();
     Ok(MigratedModule {
         lang: SrcLang::Python,
-        structs: Vec::new(),
+        structs,
         fns,
         py_consts,
         needs_py_floordiv: py_helpers.floordiv,
@@ -11081,6 +11382,7 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
         needs_py_ipow: py_helpers.ipow,
         needs_py_fminmax: py_helpers.fminmax,
         needs_py_id_i64: py_helpers.id_i64,
+        needs_py_str_helpers: py_helpers.str_helpers,
         needs_c_le_helpers: false,
         rust_option_types: BTreeSet::new(),
         needs_rust_utf8_iter: false,
@@ -11190,6 +11492,66 @@ r#"fn __py_ffloormod(a: f64, b: f64) -> f64 {
 }
 
 "#,
+        );
+    }
+    if m.needs_py_str_helpers {
+        out.push_str(
+r#"fn __py_is_ws(b: u8) -> bool {
+  b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+fn __py_trim(s: &[u8]) -> tensor<u8>[0] {
+  let mut lo: usize = 0usize
+  let mut hi: usize = s.len
+  while lo < hi && __py_is_ws(s[lo]) { lo = lo + 1usize }
+  while hi > lo && __py_is_ws(s[hi - 1usize]) { hi = hi - 1usize }
+  let n: usize = hi - lo
+  let mut out = tensor<u8>[n](0)
+  let mut i: usize = 0usize
+  while i < n { out[i] = s[lo + i]; i = i + 1usize }
+  out
+}
+fn __py_lstrip(s: &[u8]) -> tensor<u8>[0] {
+  let mut lo: usize = 0usize
+  let hi: usize = s.len
+  while lo < hi && __py_is_ws(s[lo]) { lo = lo + 1usize }
+  let n: usize = hi - lo
+  let mut out = tensor<u8>[n](0)
+  let mut i: usize = 0usize
+  while i < n { out[i] = s[lo + i]; i = i + 1usize }
+  out
+}
+fn __py_rstrip(s: &[u8]) -> tensor<u8>[0] {
+  let mut hi: usize = s.len
+  while hi > 0usize && __py_is_ws(s[hi - 1usize]) { hi = hi - 1usize }
+  let mut out = tensor<u8>[hi](0)
+  let mut i: usize = 0usize
+  while i < hi { out[i] = s[i]; i = i + 1usize }
+  out
+}
+fn __py_lower(s: &[u8]) -> tensor<u8>[0] {
+  let n: usize = s.len
+  let mut out = tensor<u8>[n](0)
+  let mut i: usize = 0usize
+  while i < n {
+    let b: u8 = s[i]
+    out[i] = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    i = i + 1usize
+  }
+  out
+}
+fn __py_upper(s: &[u8]) -> tensor<u8>[0] {
+  let n: usize = s.len
+  let mut out = tensor<u8>[n](0)
+  let mut i: usize = 0usize
+  while i < n {
+    let b: u8 = s[i]
+    out[i] = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    i = i + 1usize
+  }
+  out
+}
+
+"#
         );
     }
     if m.needs_py_id_i64 {
@@ -11992,6 +12354,12 @@ fn is_converter_prelude_item(name: &str) -> bool {
             | "py_max3_f64"
             | "py_min3_f64"
             | "py_mod1_f64"
+            | "py_has_byte"
+            | "py_strip_into"
+            | "py_lower_into"
+            | "py_upper_into"
+            | "py_strip_lower_into"
+            | "py_strip_upper_into"
     )
 }
 
@@ -12113,7 +12481,16 @@ fn try_run_pure_converter(
             &["phase_rs_convert", "phase-rs-convert"][..],
             false,
         ),
-        SrcLang::Cpp => return None,
+        SrcLang::Cpp => {
+            if !orig_src.contains("priority_queue<") {
+                return None;
+            }
+            (
+                "PHASE_C_CONVERT",
+                &["phase_c_convert", "phase-c-convert"][..],
+                true,
+            )
+        }
     };
     let bin = find_pure_converter(env_var, bin_names)?;
     let conv_label = bin
@@ -12444,7 +12821,10 @@ pub fn cmd_migrate(
 
     // Prefer pure-Phase converters for C, Python, and Rust (when not running built-in --verify-equiv), Go, and JS.
     let use_pure_first = matches!(lang, SrcLang::Go | SrcLang::Js)
-        || (matches!(lang, SrcLang::C | SrcLang::Python | SrcLang::Rust) && !verify_equiv);
+        || (matches!(
+            lang,
+            SrcLang::C | SrcLang::Cpp | SrcLang::Python | SrcLang::Rust
+        ) && !verify_equiv);
     if use_pure_first {
         match try_run_pure_converter(lang, input, &orig_src) {
             Some(Ok((conv_label, raw_phase))) => {
@@ -13934,11 +14314,11 @@ def normalize_pair(a, b):
         let out = emit_phase_from_migrated(&m, "unseen_str_methods.py");
         assert!(out.contains("pub fn clean_word(w: &[u8]) -> tensor<u8>[0]"), "clean_word sig:
 {out}");
-        assert!(out.contains("return w.trim()"), "clean_word body:
+        assert!(out.contains("return __py_trim(w)"), "clean_word body:
 {out}");
         assert!(out.contains("pub fn normalize_pair(a: &[u8], b: f64) -> tensor<u8>[0]"), "normalize_pair sig:
 {out}");
-        assert!(out.contains("return a.trim().lower()"), "normalize_pair body:
+        assert!(out.contains("return __py_lower(__py_trim(a))"), "normalize_pair body:
 {out}");
     }
 
@@ -13974,6 +14354,12 @@ fn py_min2_f64(a: f64, b: f64) -> f64 { return a }
 fn py_max3_f64(a: f64, b: f64, c: f64) -> f64 { return a }
 fn py_min3_f64(a: f64, b: f64, c: f64) -> f64 { return a }
 fn py_mod1_f64(x: f64) -> f64 { return x }
+fn py_has_byte(chars: &[u8], b: u8) -> bool { return false }
+fn py_strip_into(src: &[u8], chars: &[u8], out: &mut [u8]) -> usize { return 0 }
+fn py_lower_into(src: &[u8], out: &mut [u8]) -> usize { return 0 }
+fn py_upper_into(src: &[u8], out: &mut [u8]) -> usize { return 0 }
+fn py_strip_lower_into(src: &[u8], chars: &[u8], out: &mut [u8]) -> usize { return 0 }
+fn py_strip_upper_into(src: &[u8], chars: &[u8], out: &mut [u8]) -> usize { return 0 }
 "#;
         assert!(!looks_like_real_phase_module(prelude_only));
         let with_user = format!("{prelude_only}
@@ -14043,6 +14429,36 @@ for k, v in sorted(freq.items(), key=lambda p: (-p[1], p[0]))[:5]:
     }
 
     #[test]
+    fn test_cpp_priority_queue_not_empty_silent() {
+        let cpp = r#"
+#include <iostream>
+#include <queue>
+#include <string>
+using namespace std;
+int main() {
+    priority_queue<int> pq;
+    string cmd;
+    while (cin >> cmd) {
+        if (cmd == "push") {
+            int x;
+            cin >> x;
+            pq.push(x);
+        } else if (cmd == "pop") {
+            if (!pq.empty()) {
+                cout << pq.top() << "\n";
+                pq.pop();
+            }
+        }
+    }
+    return 0;
+}
+"#;
+        let m = parse_c_or_cpp_module(cpp, SrcLang::Cpp).expect("parse cpp !pq.empty()");
+        let out = emit_phase_from_migrated(&m, "queue.cpp");
+        assert!(out.contains("if empty_msg.len() > 0usize"), "missing silent-empty guard:\n{out}");
+        assert!(out.contains("\"\""), "expected empty empty_msg:\n{out}");
+    }
+
     fn test_cpp_priority_queue_drain_max_and_min() {
         let cpp_max = r#"
 #include <iostream>
@@ -14152,5 +14568,19 @@ class BoxVal:
         let out = emit_phase_from_migrated(&m, "box.py");
         assert!(!out.contains("let mut self.x"), "dotted field assign must not emit let mut:\n{out}");
         assert!(out.contains("self.x = x"), "expected plain field assign:\n{out}");
+    }
+
+    #[test]
+    fn test_py_join_genexpr_lowering() {
+        let py = r#"
+def join_items(chunks):
+    res = '-'.join(s.replace('-', '\\-') for s in chunks)
+    return res
+"#;
+        let m = parse_python_module(py).expect("parse join genexpr");
+        let out = emit_phase_from_migrated(&m, "join_mod.py");
+        assert!(out.contains("tensor<u8>[0](0)"), "expected tensor<u8>[0] init:\n{out}");
+        assert!(out.contains("for s in chunks {"), "expected for loop:\n{out}");
+        assert!(!out.contains(".join("), "join genexpr should be lowered:\n{out}");
     }
 }

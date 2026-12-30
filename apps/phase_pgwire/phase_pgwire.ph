@@ -352,7 +352,7 @@ fn parse_i64_slice(buf: &[u8], off: usize, len: usize, out: &mut [i64]) -> bool 
   }
   if neg {
     if acc > 9223372036854775808u64 { return false }
-    out[0usize] = (0u64 - acc) as i64
+    out[0usize] = wrapping_sub(0u64, acc) as i64
   } else {
     if acc > 9223372036854775807u64 { return false }
     out[0usize] = acc as i64

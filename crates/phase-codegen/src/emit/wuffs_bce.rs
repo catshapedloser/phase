@@ -15,7 +15,7 @@
 //! - Control-flow joins (`if`/`else`, `match`, `switch`, short-circuit `&&`/`||`)
 //!   conservatively compute interval hulls and relation intersections.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use phase_ast::{
     AssignOp, BinOp, Block, ElseBranch, Expr, ExprKind, Literal, Pattern, PatternKind, Stmt,
@@ -148,14 +148,14 @@ struct AffineTerm {
 /// Per-function Wuffs/SPARK affine & interval fact table.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WuffsBceState {
-    intervals: HashMap<String, Interval>,
-    slice_min_len: HashMap<String, u64>,
-    slice_exact_len: HashMap<String, u64>,
+    intervals: BTreeMap<String, Interval>,
+    slice_min_len: BTreeMap<String, u64>,
+    slice_exact_len: BTreeMap<String, u64>,
     /// `diff_le[x][y] = c` means mathematical `x - y <= c` (no wraparound).
-    diff_le: HashMap<Atom, HashMap<Atom, i128>>,
+    diff_le: BTreeMap<Atom, BTreeMap<Atom, i128>>,
     sum_bounds: Vec<SumBound>,
     /// Scalar variables proven `0 <= v <= max_slice_len` (`isize::MAX`).
-    bounded_by_slice: HashSet<String>,
+    bounded_by_slice: BTreeSet<String>,
 }
 
 const MAX_DIFF_HOPS: usize = 6;
@@ -374,7 +374,7 @@ impl WuffsBceState {
         if !self.diff_le.contains_key(&start) {
             return;
         }
-        let mut best_lo: HashMap<Atom, i128> = HashMap::new();
+        let mut best_lo: BTreeMap<Atom, i128> = BTreeMap::new();
         let mut queue: VecDeque<(Atom, i128, usize)> = VecDeque::new();
         best_lo.insert(start.clone(), start_lo);
         queue.push_back((start, start_lo, 0));
@@ -449,7 +449,7 @@ impl WuffsBceState {
             // finds the minimum across all short paths in microseconds.
             let _ = direct;
         }
-        let mut best: HashMap<&Atom, i128> = HashMap::new();
+        let mut best: BTreeMap<&Atom, i128> = BTreeMap::new();
         best.insert(src, 0);
         let mut frontier: VecDeque<(&Atom, i128, usize)> = VecDeque::new();
         frontier.push_back((src, 0, 0));

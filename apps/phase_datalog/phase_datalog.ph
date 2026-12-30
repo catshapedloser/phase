@@ -807,7 +807,7 @@ fn dl_lex(
         emit_k = TK_INT
         emit_off = start_d as u32
         emit_len = (pos - start_d) as u32
-        emit_i64 = if neg { (0u64 - acc) as i64 } else { acc as i64 }
+        emit_i64 = if neg { wrapping_sub(0u64, acc) as i64 } else { acc as i64 }
       } else if is_ident_start(c) {
         // Identifier or wildcard _
         let start_i: usize = pos

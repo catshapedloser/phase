@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 mod own_lists;
+mod own_texts;
 mod promises;
 mod settle;
 
@@ -33,7 +34,11 @@ pub fn library_words_wanted(tokens: &[Token]) -> std::collections::BTreeSet<Stri
 
 /// The Phase source for the lists of the program's own things that `wanted` asks for.
 pub fn own_list_source(tokens: &[Token], wanted: &std::collections::BTreeSet<String>) -> String {
-    parse_as_written(tokens).map(|prog| own_lists::Things::of(&prog).source(wanted)).unwrap_or_default()
+    let source = |mut prog: Program| {
+        own_texts::Owned::from_words(wanted).apply(&mut prog);
+        own_lists::Things::of(&prog).source(wanted)
+    };
+    parse_as_written(tokens).map(source).unwrap_or_default()
 }
 
 /// The program exactly as somebody typed it, for tools that write it back.
@@ -87,6 +92,9 @@ struct Parser<'a> {
     /// The program has a variable called `stdin`.
     has_own_stdin: bool,
     seen_traits: HashSet<String>,
+    /// After `#floats(f32)` a float written without its kind means `f32`, so `0.5` needs no suffix.
+    /// It holds from there on, up to the next `#floats`. `#floats(any)` ends it.
+    plain_floats: Option<String>,
 }
 
 /// Where a name inside `{ }` in a text is in the file, so a message points at it and a fix changes it.
@@ -121,6 +129,7 @@ impl<'a> Parser<'a> {
             depth_exceeded: false,
             has_own_stdin: Self::has_own_stdin(tokens),
             seen_traits: HashSet::new(),
+            plain_floats: None,
         }
     }
 
@@ -1299,12 +1308,31 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        if name == "floats" {
+            self.set_plain_floats(&args, start.merge(end))?;
+        }
         Ok(Attr {
             id,
             span: start.merge(end),
             name,
             args,
         })
+    }
+
+    fn set_plain_floats(&mut self, args: &[Arg], span: Span) -> Result<(), ()> {
+        let kind = match args {
+            [Arg { value: Expr { kind: ExprKind::Path(p), .. }, .. }] => p.segments.join("::"),
+            _ => String::new(),
+        };
+        self.plain_floats = match kind.as_str() {
+            "f16" | "f32" | "f64" => Some(kind),
+            "any" => None,
+            _ => {
+                self.err("E_PARSE_ATTR", "`#floats` takes `f32`, `f64`, `f16` or `any`, as in `#floats(f32)`", span);
+                return Err(());
+            }
+        };
+        Ok(())
     }
 
     fn parse_opt_mode(&mut self) -> Option<Mode> {
@@ -1944,6 +1972,18 @@ impl<'a> Parser<'a> {
         if self.eat(&TokenKind::LBracket).is_some() {
             let start = self.prev_span();
             let elem = self.parse_type()?;
+            if self.is_kind(&TokenKind::RBracket) {
+                let end = self.expect(&TokenKind::RBracket, "']'")?;
+                let span = start.merge(end);
+                // `[[str]]` is put right from the inside out.
+                let inside = self.diags.last().is_some_and(|d| d.code == "E_LIST_TYPE" && d.span.start > start.start);
+                if !inside {
+                    let message = "a list that grows is written `List<..>` with what is in it, as in `List<str>`; one that never grows says how many, as in `[str; 3]`";
+                    self.diags.push(ParseDiag { code: "E_LIST_TYPE".to_string(), message: message.to_string(), span });
+                }
+                let path = Path { span, segments: vec!["List".to_string()] };
+                return Ok((BaseType::Named { path, type_args: vec![elem] }, span));
+            }
             self.expect(&TokenKind::Semi, "';'")?;
             let len = self.with_allow_struct_lit(true, Self::parse_expr)?;
             let end = self.expect(&TokenKind::RBracket, "']'")?;
@@ -2655,6 +2695,19 @@ impl<'a> Parser<'a> {
                     let id = self.alloc_id();
                     let span = lhs.span.merge(rhs.span);
                     Ok(TailStmt::Assign { id, span, lhs, op, rhs })
+                } else if let Some(method) = self.peek_wrapping_assign_method() {
+                    if !is_unary_expr(&lhs, &self.paren_wrapped_exprs) {
+                        self.err(
+                            "E_PARSE_ASSIGN",
+                            "invalid assignment left-hand side",
+                            lhs.span,
+                        );
+                        return Err(());
+                    }
+                    self.advance();
+                    self.advance();
+                    let rhs = self.parse_expr()?;
+                    self.build_wrapping_assign(lhs, method, rhs)
                 } else if let Some(binop) = self.peek_desugared_assign_binop() {
                     if !is_unary_expr(&lhs, &self.paren_wrapped_exprs) {
                         self.err(
@@ -2683,6 +2736,68 @@ impl<'a> Parser<'a> {
             Some(TokenKind::SlashEq) => Some(AssignOp::DivAssign),
             _ => None,
         }
+    }
+
+    fn peek_wrapping_assign_method(&self) -> Option<&'static str> {
+        match (self.peek(), self.peek_at(1)) {
+            (Some(TokenKind::Plus), Some(TokenKind::PercentEq)) => Some("wrapping_add"),
+            (Some(TokenKind::Minus), Some(TokenKind::PercentEq)) => Some("wrapping_sub"),
+            (Some(TokenKind::Star), Some(TokenKind::PercentEq)) => Some("wrapping_mul"),
+            _ => None,
+        }
+    }
+
+    fn build_wrapping_call(&mut self, lhs: Expr, method: &'static str, rhs: Expr) -> Expr {
+        let span = lhs.span.merge(rhs.span);
+        let rhs_span = rhs.span;
+        let callee = Expr {
+            id: self.alloc_id(),
+            span,
+            kind: ExprKind::FieldAccess {
+                target: Box::new(lhs),
+                field: method.to_string(),
+            },
+        };
+        let arg = Arg {
+            id: self.alloc_id(),
+            span: rhs_span,
+            name: None,
+            value: rhs,
+        };
+        Expr {
+            id: self.alloc_id(),
+            span,
+            kind: ExprKind::Call {
+                callee: Box::new(callee),
+                args: vec![arg],
+                in_region: None,
+            },
+        }
+    }
+
+    fn build_wrapping_assign(
+        &mut self,
+        lhs: Expr,
+        method: &'static str,
+        rhs: Expr,
+    ) -> Result<TailStmt, ()> {
+        let Some(lhs_copy) = self.clone_pure_place_fresh_ids(&lhs) else {
+            self.err(
+                "E_PARSE_ASSIGN",
+                "wrapping compound assignment requires a side-effect-free target place",
+                lhs.span,
+            );
+            return Err(());
+        };
+        let span = lhs.span.merge(rhs.span);
+        let rhs_combined = self.build_wrapping_call(lhs_copy, method, rhs);
+        Ok(TailStmt::Assign {
+            id: self.alloc_id(),
+            span,
+            lhs,
+            op: AssignOp::Assign,
+            rhs: rhs_combined,
+        })
     }
 
     fn peek_desugared_assign_binop(&self) -> Option<BinOp> {
@@ -2724,6 +2839,11 @@ impl<'a> Parser<'a> {
             } => ExprKind::Unary {
                 op: UnaryOp::Deref,
                 expr: Box::new(self.clone_pure_place_fresh_ids(inner)?),
+            },
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.clone_pure_place_fresh_ids(lhs)?),
+                rhs: Box::new(self.clone_pure_place_fresh_ids(rhs)?),
             },
             _ => return None,
         };
@@ -4616,6 +4736,23 @@ impl<'a> Parser<'a> {
     fn parse_add_expr(&mut self) -> Result<Expr, ()> {
         let mut lhs = self.parse_mul_expr()?;
         loop {
+            if let Some(method) = match (self.peek(), self.peek_at(1)) {
+                (Some(TokenKind::Plus), Some(TokenKind::Percent)) => Some("wrapping_add"),
+                (Some(TokenKind::Minus), Some(TokenKind::Percent)) => Some("wrapping_sub"),
+                _ => None,
+            } {
+                self.advance();
+                self.advance();
+                let rhs = self.parse_mul_expr()?;
+                lhs = self.build_wrapping_call(lhs, method, rhs);
+                continue;
+            }
+            if matches!(
+                (self.peek(), self.peek_at(1)),
+                (Some(TokenKind::Plus | TokenKind::Minus), Some(TokenKind::PercentEq))
+            ) {
+                break;
+            }
             let op = match self.peek() {
                 Some(TokenKind::Plus) => BinOp::Add,
                 Some(TokenKind::Minus) => BinOp::Sub,
@@ -4641,6 +4778,22 @@ impl<'a> Parser<'a> {
     fn parse_mul_expr(&mut self) -> Result<Expr, ()> {
         let mut lhs = self.parse_cast_expr()?;
         loop {
+            if matches!(
+                (self.peek(), self.peek_at(1)),
+                (Some(TokenKind::Star), Some(TokenKind::Percent))
+            ) {
+                self.advance();
+                self.advance();
+                let rhs = self.parse_cast_expr()?;
+                lhs = self.build_wrapping_call(lhs, "wrapping_mul", rhs);
+                continue;
+            }
+            if matches!(
+                (self.peek(), self.peek_at(1)),
+                (Some(TokenKind::Star), Some(TokenKind::PercentEq))
+            ) {
+                break;
+            }
             let op = match self.peek() {
                 Some(TokenKind::Star) => BinOp::Mul,
                 Some(TokenKind::Slash) => BinOp::Div,
@@ -4990,7 +5143,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The text in `println("{words.join("-")}")` ends at the second quote, so what follows makes no
-    /// sense. Says so there, before the rest is read as something else (issue 302).
+    /// sense. Says so there, before the rest is read as something else.
     fn no_quotes_in_holes(&mut self, callee: &Expr) -> Result<(), ()> {
         let (Some(TokenKind::StrLit(text)), Some(next)) = (self.peek_at(0), self.peek_at(1)) else { return Ok(()) };
         let cut_short = Self::fills_in_text(callee)
@@ -5056,6 +5209,7 @@ impl<'a> Parser<'a> {
                 };
                 let mut sub = Parser::new(&sub_tokens);
                 sub.has_own_stdin = self.has_own_stdin;
+                sub.plain_floats = self.plain_floats.clone();
                 let parsed = match sub.parse_expr() {
                     Ok(e) => e,
                     Err(()) => {
@@ -5107,6 +5261,7 @@ impl<'a> Parser<'a> {
             }
             Some(TokenKind::FloatLit { value, suffix, raw }) => {
                 let span = self.advance().expect("checked").span;
+                let suffix = suffix.or_else(|| self.plain_floats.clone());
                 Ok(Expr {
                     id,
                     span,

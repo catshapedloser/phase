@@ -580,7 +580,7 @@ pub fn clos_uncalled(mut x: i64) -> i64
 }
 "#;
     assert!(
-        // `x = 5` in there is refused outright now (issue 309), which is as good as not proven.
+        // `x = 5` in there is refused outright now, which is as good as not proven.
         !verify_program(src_clos_uncalled).is_ok_and(|r| r.ok),
         "uncalled closure body leaked `x = 5` into outer ensures check"
     );

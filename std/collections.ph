@@ -923,6 +923,58 @@ pub fn fm_set(m: &mut StrMapF64, k: &[u8], v: f64) {
   }
 }
 
+// Words to texts: a phone book, a dictionary. `map()` turns into this one by itself when the program
+// puts text in it. A changed text goes at the end and `at` says where, so a change costs the same
+// however long the map is. Texts nobody asks for any more are swept out once they are the most.
+pub struct StrMapStr {
+  pub keys: StrList,
+  pub texts: StrList,
+  pub at: VecI64,
+  pub idx: HashIdx,
+}
+
+pub fn tm_new() -> StrMapStr {
+  StrMapStr(sl_new(), sl_new(), vi_new(), hi_new())
+}
+
+pub fn tm_find(m: &StrMapStr, k: &[u8]) -> i64 {
+  hi_find(&m.idx, &m.keys, k, fnv1a_bytes(k))
+}
+
+pub fn tm_val(m: &StrMapStr, i: usize) -> tensor<u8>[0] {
+  sl_get(&m.texts, vi_get(&m.at, i) as usize)
+}
+
+pub fn tm_get(m: &StrMapStr, k: &[u8]) -> tensor<u8>[0] {
+  let i = tm_find(m, k)
+  if i < 0 {
+    return tensor<u8>[0](0)
+  }
+  tm_val(m, i as usize)
+}
+
+pub fn tm_set(m: &mut StrMapStr, k: &[u8], v: &[u8]) {
+  let i = tm_find(m, k)
+  if i < 0 {
+    let entry = m.keys.n as i64
+    sl_push(&mut m.keys, k)
+    vi_push(&mut m.at, m.texts.n as i64)
+    hi_insert_new(&mut m.idx, entry, fnv1a_bytes(k))
+  } else {
+    vi_set(&mut m.at, i as usize, m.texts.n as i64)
+  }
+  sl_push(&mut m.texts, v)
+  if m.texts.n > 32 + 2 * m.keys.n {
+    let mut kept = sl_new()
+    for j in 0..m.keys.n {
+      let text = tm_val(m, j)
+      vi_set(&mut m.at, j, j as i64)
+      sl_push(&mut kept, text.as_flat())
+    }
+    m.texts = kept
+  }
+}
+
 pub struct StrMapI64 {
   pub keys: StrList,
   pub vals: VecI64,

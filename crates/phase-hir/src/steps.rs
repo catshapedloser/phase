@@ -1520,7 +1520,10 @@ impl<'a> Lower<'a> {
             return self.call_phase(e, (f, name), args.iter().map(|a| &a.value), in_region, to);
         }
         let of_enum = path.len() > 1 && self.makers.contains_key(path[path.len() - 2].as_str());
-        let maker = of_enum || self.makers.contains_key(name);
+        let builtin_variant = path.len() == 1
+            && matches!(name, "Some" | "None" | "Ok" | "Err")
+            && matches!(self.of(e), HirType::Enum { .. });
+        let maker = of_enum || builtin_variant || self.makers.contains_key(name);
         let wants: Option<Vec<HirType>> = match self.of(callee) {
             HirType::Fn { params, .. } if !maker => Some(params),
             _ => None,

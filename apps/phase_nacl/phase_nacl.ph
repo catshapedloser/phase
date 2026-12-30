@@ -1984,7 +1984,7 @@ fn ed_build_tables(base_tbl: &mut [i64], bi_tbl: &mut [i64]) -> ()
 
 fn ct_eq_i64(a: i64, b: i64) -> i64 {
   let x: u64 = (a ^ b) as u64
-  let nz: u64 = (x | (0u64 - x)) >> 63u64
+  let nz: u64 = (x | wrapping_sub(0u64, x)) >> 63u64
   (1u64 - nz) as i64
 }
 
