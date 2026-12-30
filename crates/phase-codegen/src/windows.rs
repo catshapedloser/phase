@@ -19,6 +19,7 @@ const C_NAMES: &str = "#include <malloc.h>\n#include <stdio.h>\n#include <stdlib
 long long phase_win_sysconf(int);\n\
 #define _SC_NPROCESSORS_ONLN 84\n#define sysconf(name) ((long)phase_win_sysconf(name))\n\
 #define aligned_alloc(align, size) _aligned_malloc(size, align)\n\
+#define posix_memalign(out, align, size) ((*(out) = _aligned_malloc(size, align)) ? 0 : 12)\n\
 static inline void *phase_win_zeroed(size_t n, size_t size) {\n\
   size_t all = n * size;\n  if (size != 0 && all / size != n) return NULL;\n\
   void *p = _aligned_malloc(all, 16);\n  if (p) __builtin_memset(p, 0, all);\n  return p;\n}\n\
@@ -79,13 +80,17 @@ fn names_after<'a>(ir: &'a str, keyword: &str) -> HashSet<&'a str> {
         .collect()
 }
 
+/// Windows writes `-nan(ind)` where everybody else writes `-nan`. MinGW brings a `snprintf` that
+/// doesn't.
+const EXACT_NUMBERS: (&str, &str) = ("snprintf", "__mingw_");
+
 /// Sends every call to `open` that this module doesn't answer itself to `phase_win_open`, and the
 /// same for each other name in `answered`.
 fn send_to_windows(ir: &str, answered: &HashSet<&str>) -> String {
     let own = names_after(ir, "define ");
     let away: HashSet<&str> = names_after(ir, "declare ")
         .into_iter()
-        .filter(|n| answered.contains(n) && !own.contains(n))
+        .filter(|n| (answered.contains(n) || *n == EXACT_NUMBERS.0) && !own.contains(n))
         .collect();
     let mut out = String::with_capacity(ir.len() + 1024);
     let mut rest = ir;
@@ -97,7 +102,7 @@ fn send_to_windows(ir: &str, answered: &HashSet<&str>) -> String {
         // Text in the program is written `c"mail@open"`; there an `@` follows a letter or a quote.
         let is_name = out[..out.len() - 1].ends_with([' ', '(', ',']) || out.len() == 1;
         if whole && is_name && away.contains(name) {
-            out.push_str(PREFIX);
+            out.push_str(if name == EXACT_NUMBERS.0 { EXACT_NUMBERS.1 } else { PREFIX });
         }
     }
     out.push_str(rest);
@@ -165,9 +170,8 @@ pub(crate) fn build_program(
 
     let mut link = clang();
     link.args(["-static", "-fuse-ld=lld", "-Wl,--gc-sections", "-s"]);
-    if dylib {
-        link.arg("-shared");
-    }
+    // As much room for nested calls as Linux and a Mac give. Windows gives an eighth of it.
+    link.arg(if dylib { "-shared" } else { "-Wl,--stack,8388608" });
     let rt_names = names_after(&rt_ir, "define ");
     let mut parts = Vec::new();
     for (file, ir) in [("win_abi", &win_ir), ("rt_abi", &rt_ir)] {
@@ -221,10 +225,7 @@ pub(crate) fn build_program(
     }
 
     let program = tmp.path().join("program.ll");
-    link.args(["-x", "ir"]).arg(&program).args(["-x", "none"]);
-    if needs_c {
-        link.arg("-lwinpthread");
-    }
+    link.args(["-x", "ir"]).arg(&program).args(["-x", "none", "-lwinpthread"]);
     link.arg("-o").arg(out_path);
 
     // A program that is only run and thrown away is kept, so running it again doesn't build it.

@@ -58,4 +58,4 @@ jobs:
           tr -d '\r' < .github/win-expected.txt > "$RUNNER_TEMP/want.txt"
           comm -12 "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/got.txt" | wc -l
           diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/got.txt" | tee "$RUNNER_TEMP/diff.txt" || true
-          for n in $(grep '^>' "$RUNNER_TEMP/diff.txt" | cut -d' ' -f2 | head -25); do echo "--- $n"; head -c 400 "$w/$n.said" 2>/dev/null; head -c 300 "$w/$n/err" 2>/dev/null; done
+          for n in $(grep '^>' "$RUNNER_TEMP/diff.txt" | cut -d' ' -f2 | head -40); do echo "--- $n"; head -c 300 "$w/$n.said" 2>/dev/null || true; head -c 300 "$w/$n/err" 2>/dev/null; tail -c 600 "$w/$n/log"; done || true

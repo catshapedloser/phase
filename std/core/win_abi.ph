@@ -45,6 +45,7 @@ extern "C" {
   fn HeapFree(heap: *mut u8, flags: u32, p: *mut u8) -> i32;
   fn GetFileInformationByHandle(h: *mut u8, out: *mut u8) -> i32;
   fn GetFileInformationByHandleEx(h: *mut u8, what: i32, out: *mut u8, n: u32) -> i32;
+  fn GetTempPathW(room: u32, out: *mut u8) -> u32;
   fn GetFileAttributesW(name: *u8) -> u32;
   fn SetFileAttributesW(name: *u8, attrs: u32) -> i32;
   fn DeleteFileW(name: *u8) -> i32;
@@ -173,7 +174,17 @@ fn wide(name: usize) -> usize {
     poke16(w, 78usize); poke16(w + 2usize, 85usize); poke16(w + 4usize, 76usize)
     return w
   }
-  if MultiByteToWideChar(UTF8, 8u32, name as *u8, -1i32, w as *mut u8, 32768i32) == 0i32 {
+  // Windows has no /tmp. Programs that use it get the person's own folder for passing files.
+  let mut from = name
+  let mut at: usize = 0usize
+  if peek8(name) == 47u8 && peek8(name + 1usize) == 116u8 && peek8(name + 2usize) == 109u8 && peek8(name + 3usize) == 112u8 {
+    let after = peek8(name + 4usize)
+    if after == 0u8 || after == 47u8 {
+      at = GetTempPathW(32000u32, w as *mut u8) as usize
+      from = name + (if after == 47u8 { 5usize } else { 4usize })
+    }
+  }
+  if MultiByteToWideChar(UTF8, 8u32, from as *u8, -1i32, (w + at * 2usize) as *mut u8, 32768i32 - (at as i32)) == 0i32 {
     give(w)
     return NONE
   }

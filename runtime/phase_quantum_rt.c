@@ -4,7 +4,7 @@
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
-#elif defined(__x86_64__) && defined(__SSE2__)
+#elif defined(__x86_64__) && defined(__SSE3__)
 #include <immintrin.h>
 typedef __m128d float64x2_t;
 static inline float64x2_t vld1q_f64(const double *p) { return _mm_loadu_pd(p); }

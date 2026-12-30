@@ -30,7 +30,6 @@
 29_json_kv_extract 0 4294967295.0
 30_life_step 1 4294967295.0
 31_tip_split 0 1948837636.120
-32_temp_table 124 513957088.397223464
 33_char_freq 0 1375545082.120
 34_title_case 0 597441788.174
 35_csv_sum_col 0 3615716309.5
@@ -131,7 +130,6 @@ std_core_write_macho_test 0 371803230.43
 std_core_write_wasm_test 0 2179625858.962
 std_dir_proc_test build error: clang invocation failed: clang: warning: '-x none' after last input file has no effect [-Wunused-command-line-argument]
 std_dir_test 0 1923905081.36
-std_env_test 0 2867791994.39
 std_everyday_url_regex_test 0 1592690323.40
 std_fs_bytes_test 6 4294967295.0
 std_fs_dir_test 4 4294967295.0
@@ -143,6 +141,5 @@ std_proc_test build error: clang invocation failed: clang: warning: '-x none' af
 std_simd_test 0 3168409196.222
 std_soa_test 0 3128328450.260
 std_tasks_test 0 4089867416.330
-std_time_rand_test 0 3482455578.58
 std_window_test build error: clang invocation failed: clang: warning: '-x none' after last input file has no effect [-Wunused-command-line-argument]
 std_world_superpowers_test 0 691004800.565

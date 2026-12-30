@@ -697,6 +697,13 @@ impl<'a> Lexer<'a> {
                 chunk_start = p;
                 continue;
             }
+            // Windows ends a line in a file with \r\n. In a text, a new line is the same everywhere.
+            if b == b'\r' && bytes.get(p + 1) == Some(&b'\n') {
+                out.get_or_insert_with(String::new).push_str(&self.src[chunk_start..p]);
+                p += 1;
+                chunk_start = p;
+                continue;
+            }
             if b == b'\n' {
                 line += 1;
                 col = 1;
@@ -732,7 +739,7 @@ impl<'a> Lexer<'a> {
         while p < len {
             let b = bytes[p];
             if b == b'"' {
-                let s = self.src[content_start..p].to_owned();
+                let s = self.src[content_start..p].replace("\r\n", "\n");
                 p += 1;
                 col += 1;
                 self.pos = p;
@@ -1902,6 +1909,15 @@ mod tests {
             .into_iter()
             .map(|t| t.kind)
             .collect()
+    }
+
+    #[test]
+    fn a_new_line_inside_a_text_is_the_same_in_a_windows_file() {
+        for src in ["\"a\nb\\tc\n\"", "r\"a\nb\n\""] {
+            assert_eq!(kinds(src), kinds(&src.replace('\n', "\r\n")), "{src}");
+        }
+        // A \\r that was asked for stays.
+        assert_eq!(kinds("\"a\\r\\n\"")[0], TokenKind::StrLit("a\r\n".to_string()));
     }
 
     #[test]
