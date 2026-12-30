@@ -14,7 +14,7 @@ fn press(letters: &[u32]) {
 
 fn main() {
   let typed: [u32; 14] = [74, 111, 115, 233, 32, 10003, 13, 13, 52, 50, 13, 97, 98, 13]
-  press(&typed[..])
+  press(&typed)
   let name = ask("Name? ")
   let empty = ask("Nothing? ")
   let n = ask("Number? ")
