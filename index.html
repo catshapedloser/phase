@@ -35,6 +35,7 @@ h4 { font: 700 19px/1.3 var(--body); margin: 0; }
 p { margin: 0 0 14px; max-width: 58ch; text-wrap: pretty; }
 button, input { font: inherit; color: inherit; }
 :focus-visible { outline: 3px solid var(--purple); outline-offset: 3px; }
+.get { display: inline-block; background: var(--purple); color: #fff; font-weight: 700; padding: 13px 22px; text-decoration: none; }
 #top { padding-top: 22px; padding-bottom: 46px; }
 
 /* the function, and the seven programs that call it */
@@ -132,6 +133,8 @@ summary { cursor: pointer; list-style: none; } summary::-webkit-details-marker {
 <h1>Phase fits in where you already are</h1>
 <p>That's the plan, anyway. It's a new programming language you should be able to drop into any program, whatever it's written in.</p>
 <p>So far one small function has gone into all seven of these and given the same answer every time. Whole codebases are still ahead.</p>
+<p><a class="get" href="https://github.com/catshapedloser/phase#get-it">Get Phase</a></p>
+<p>It's free and open. It runs on Macs with Apple silicon and on Ubuntu, which Windows can run too. It's early, so try it on something small.</p>
 </section>
 <section id="same"><h2>It really is the same function</h2>
 <p>It takes a number and counts how many steps it needs to get down to 1. Even numbers get halved. Odd ones get tripled, plus one.</p>
@@ -204,7 +207,7 @@ console.log(<mark>steps(27)</mark>);</pre>
 <p>These four rules say where Phase is going. Under each one is how far it's got.</p>
 <ol>
 <li><span class="n" aria-hidden="true">1</span><h3>Everything we make is written in Phase.</h3><p>Games, sound, tools, AI, all of it. If something's missing, we invent it in Phase.</p><p class="far"><b>So far:</b> the programs on this page do their work in Phase. The main compiler is still written in Rust, and this page still uses JavaScript.</p></li>
-<li><span class="n" aria-hidden="true">2</span><h3>Universal means everything.</h3><p>Games, websites, phone apps, art, robots, science, quantum, AI. One language for all of it.</p><p class="far"><b>So far:</b> games, servers, a database, sound, science and AI. No phone apps or CAD yet.</p></li>
+<li><span class="n" aria-hidden="true">2</span><h3>Universal means everything.</h3><p>Games, websites, phone apps, art, robots, science, quantum, AI. One language for all of it.</p><p class="far"><b>So far:</b> games, servers, a database, sound, science, AI and a small CAD tool. One phone app has run in Apple's simulator, none on a real phone yet.</p></li>
 <li><span class="n" aria-hidden="true">3</span><h3>Anyone can pick it up.</h3><p>You, a developer, or an AI that's never seen it.</p><p class="far"><b>So far:</b> AI agents new to Phase got every small program right, but took about 2 minutes where Python took 37 seconds. We want to beat that.</p></li>
 <li><span class="n" aria-hidden="true">4</span><h3>Your code gets better, and you choose how.</h3><p>Turn a program into Phase so it comes out faster and smaller. Or keep it as it is and add a bit of Phase.</p><p class="far"><b>So far:</b> one small function works inside seven languages. Turning whole programs into Phase doesn't work yet.</p></li>
 </ol>
@@ -573,7 +576,7 @@ function tile(g, who, x, y, s) {
 <section id="read"><h2>How to read the rest</h2><div class="notes">
 <p>C, C++ and Rust are the fast languages Phase has to beat. A core is one worker inside a chip, and this Mac has 15. A race only counts if both sides get the same number of them.</p>
 <p>A <b>win</b> means Phase beat the fastest rival in the race by more than 10%, with the same number of cores on both sides, and somebody wrote both numbers down. A <b>loss</b> is the reverse, or an idea that didn't work out. Within 10% it's a <b>tie</b>, and so is a race with several parts where Phase won some and lost some. If Phase had more cores, it says <b>unfair race</b>. <b>Worked</b> means something new ran, or got better than it was before. Most entries are just <b>steps</b>: a fix or a test.</p>
-<p>On December 24 we read all 29 wins again and took 22 back. Some had more cores, some weren't against the best rival, some only beat our own older version. The page now checks this by itself.</p>
+<p>On December 24 we read all 29 wins again and took 22 back. Some had more cores, some weren't against the best rival, some only beat our own older version. Eight stand today, and the other 21 wins in the log are newer. The page now checks this by itself.</p>
 <p>The agents timed almost everything here themselves, so treat a number as a claim until it says <b>checked twice</b>. That means it was run again from scratch and held up. So far that's 3 of them.</p>
 <p>When a number is under 1x, Phase was the slower one: 0.9x vs C++ means 90% of its speed. A thousandth of a second is written ms, and fewer is faster. NumPy is a fast math library for Python. In the AI entries, a token is a word or a bit of one, and the pairs we keep adding are small programs written both in another language and in Phase, to teach our own model. File paths, account details, what things cost and code that isn't public yet are left out.</p>
 </div></section>
