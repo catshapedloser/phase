@@ -36,6 +36,7 @@ Step 'bytes' { Format-Hex 'café list.txt' }
 Step 'a mistake' { Set-Content bad.ph 'println("{nme}")'; phasec check bad.ph }
 Step 'trap' { Set-Content trap.ph 'let xs = [1, 2]', 'let mut i = 1', 'i += cli_args().len() + 5', 'println("{xs[i]}")'; phasec run trap.ph }
 Step 'a file that is not there' { phasec run nope.ph }
+Step 'the PowerShell Windows comes with' { powershell -NoProfile -Command "Set-Content -Encoding utf8 old.ph 'println(''marked é'')'.Replace([char]39,[char]34); Format-Hex old.ph | Select-Object -First 3; phasec run old.ph; phasec new hi5; cd hi5; phasec test" }
 Step 'keys in a window' { phasec build "$repo\.github\win-keys.ph" -o keys; Start-Process -Wait .\keys.exe; Get-Content -Encoding utf8 typed.txt }
 Step 'run again, from the kept parts' { foreach ($i in 1..3) { (Measure-Command { phasec run "$repo\examples\first\primes.ph" }).TotalSeconds }; (Get-ChildItem "$env:LOCALAPPDATA\phase\rt_cache" -Recurse -File).Count }
 $full = $env:Path

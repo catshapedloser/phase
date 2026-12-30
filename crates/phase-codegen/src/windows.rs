@@ -80,8 +80,8 @@ fn names_after<'a>(ir: &'a str, keyword: &str) -> HashSet<&'a str> {
         .collect()
 }
 
-/// Windows writes `-nan(ind)` where everybody else writes `-nan`. MinGW brings a `snprintf` that
-/// doesn't.
+/// Windows writes `-nan(ind)` for what isn't a number. MinGW brings a `snprintf` that writes `nan`,
+/// as a Mac does.
 const EXACT_NUMBERS: (&str, &str) = ("snprintf", "__mingw_");
 
 /// Sends every call to `open` that this module doesn't answer itself to `phase_win_open`, and the
@@ -117,6 +117,9 @@ fn explain(stderr: &str) -> CodegenError {
         .collect();
     missing.sort_unstable();
     missing.dedup();
+    if missing.contains(&"WinMain") {
+        return CodegenError::Plain("this file has no `main`, so there is no program in it to build".to_string());
+    }
     if missing.is_empty() {
         return CodegenError::ClangFailed(stderr.trim().to_string());
     }
@@ -292,6 +295,7 @@ define i64 @read(i64 %x) {\n  %a = call i32 @open(ptr %p, i32 0)\n  %b = call i6
     fn missing_names_are_said_plainly() {
         let said = explain("ld.lld: error: undefined symbol: fork\n>>> referenced by x.o\nld.lld: error: undefined symbol: fork\n");
         assert_eq!(said.to_string(), "this program uses something Phase can't do on Windows yet: fork");
+        assert!(explain("ld.lld: error: undefined symbol: WinMain\n").to_string().contains("no `main`"));
         assert_eq!(explain("  other trouble\n").to_string(), "clang invocation failed: other trouble");
     }
 }

@@ -419,7 +419,8 @@ impl<'a> Lexer<'a> {
         Self {
             src,
             bytes: src.as_bytes(),
-            pos: 0,
+            // Some Windows editors put an invisible mark in front of a file.
+            pos: if src.starts_with('\u{feff}') { 3 } else { 0 },
             line: 1,
             col: 1,
         }
@@ -1909,6 +1910,11 @@ mod tests {
             .into_iter()
             .map(|t| t.kind)
             .collect()
+    }
+
+    #[test]
+    fn the_mark_notepad_puts_in_front_of_a_file_is_stepped_over() {
+        assert_eq!(kinds("\u{feff}let a = 1\n"), kinds("let a = 1\n"));
     }
 
     #[test]
