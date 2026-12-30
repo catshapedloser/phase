@@ -36,7 +36,10 @@ Step 'bytes' { Format-Hex 'café list.txt' }
 Step 'a mistake' { Set-Content bad.ph 'println("{nme}")'; phasec check bad.ph }
 Step 'trap' { Set-Content trap.ph 'let xs = [1, 2]', 'let mut i = 1', 'i += cli_args().len() + 5', 'println("{xs[i]}")'; phasec run trap.ph }
 Step 'a file that is not there' { phasec run nope.ph }
+Step 'keys in a window' { phasec build "$repo\.github\win-keys.ph" -o keys; Start-Process -Wait .\keys.exe; Get-Content -Encoding utf8 typed.txt }
+Step 'build again, from the kept parts' { (Measure-Command { phasec run "$repo\examples\first\primes.ph" }).TotalSeconds; (Get-ChildItem "$env:LOCALAPPDATA\phase\rt_cache" -Recurse -File).Count }
 $full = $env:Path
 $env:Path = ($env:Path -split ';' | Where-Object { $_ -notmatch 'MinGW|WinGet' }) -join ';'
 Step 'no clang' { phasec run hello.ph }
 $env:Path = $full
+exit 0

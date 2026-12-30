@@ -46,5 +46,6 @@ jobs:
         if: always()
         shell: bash
         run: |
-          export PATH="$(cygpath -p "$(cat "$RUNNER_TEMP/path.txt")"):$PATH"
-          P=$(which phasec) JOBS=4 bash tests/tools/run.sh 2>&1 | tail -150
+          export PATH="/usr/bin:/mingw64/bin:$(cygpath -p "$(cat "$RUNNER_TEMP/path.txt")"):$PATH"
+          export PHASE_HOME="$PWD"
+          P=$(which phasec) JOBS=4 /usr/bin/bash tests/tools/run.sh 2>&1 | tail -150
