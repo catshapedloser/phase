@@ -11,13 +11,12 @@ fn fmt(file: &Path) -> (bool, String) {
 #[test]
 fn a_file_it_cant_tidy_is_not_touched() {
     let dir = tempfile::tempdir().unwrap();
-    let cases: [(&str, &[u8]); 6] = [
+    let cases: [(&str, &[u8]); 5] = [
         ("latin.ph", b"let a = \"caf\xe9\"\n"),
         ("utf16.ph", b"\xff\xfel\0"),
         ("comment.ph", b"let   a = 1 /* un"),
         ("text.ph", b"let   a = \"x\ny"),
         ("half.ph", b"fn f( {\n"),
-        ("mark.ph", b"\xef\xbb\xbflet   a = 1\r\n"),
     ];
     for (name, bytes) in cases {
         let file = dir.path().join(name);
@@ -27,6 +26,16 @@ fn a_file_it_cant_tidy_is_not_touched() {
         assert_eq!(std::fs::read(&file).unwrap(), bytes, "{name} changed");
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), cases.len(), "something was left behind");
+}
+
+/// Notepad puts a mark in front and ends lines its own way. Both are the file's own and stay.
+#[test]
+fn a_file_from_notepad_keeps_its_mark_and_line_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mark.ph");
+    std::fs::write(&file, b"\xef\xbb\xbflet   a = 1\r\n").unwrap();
+    assert!(fmt(&file).0);
+    assert_eq!(std::fs::read(&file).unwrap(), b"\xef\xbb\xbflet a = 1\r\n");
 }
 
 #[test]

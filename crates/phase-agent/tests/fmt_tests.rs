@@ -126,10 +126,12 @@ fn windows_line_ends_stay() {
 /// Half a file is an error, never a changed file.
 #[test]
 fn what_cant_be_read_is_an_error() {
-    for text in ["let a = 1 /* un", "let a = \"x\ny", "fn f( {\n", "\u{feff}let a = 1\n", "match x {\n"] {
+    for text in ["let a = 1 /* un", "let a = \"x\ny", "fn f( {\n", "match x {\n"] {
         assert!(format_source(text).is_err(), "{text:?}");
     }
     assert_eq!(format_source("").unwrap(), "");
+    // Phase reads a file that Notepad marked in front, and the mark stays.
+    assert_eq!(format_source("\u{feff}let   a = 1\n").unwrap(), "\u{feff}let a = 1\n");
 }
 
 /// Comments put between the words of real programs, anywhere: every one is still there, in order.

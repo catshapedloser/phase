@@ -48,7 +48,7 @@ fn format_once(src: &str) -> Result<String, FormatError> {
     let written = Words::of(src, &tokens);
     let mut kept = None;
     for careful in [false, true] {
-        let tidy = with_line_ends_of(src, format_with(src, &tokens, &prog, careful));
+        let tidy = as_windows_wrote(src, format_with(src, &tokens, &prog, careful));
         let Ok(tokens) = tokenize(0, &tidy) else { continue };
         let words = Words::of(&tidy, &tokens);
         if !words.same(&written) || !parse_as_written(&tokens).is_ok_and(|again| ast_structurally_eq(&prog, &again)) {
@@ -66,7 +66,7 @@ fn format_once(src: &str) -> Result<String, FormatError> {
 /// Formats an AST `Program` while preserving standalone and inline comments from `src`.
 pub fn format_source_preserving_comments(src: &str, prog: &Program) -> String {
     let tokens = tokenize(0, src).unwrap_or_default();
-    with_line_ends_of(src, format_with(src, &tokens, prog, false))
+    as_windows_wrote(src, format_with(src, &tokens, prog, false))
 }
 
 fn format_with(src: &str, tokens: &[Token], prog: &Program, careful: bool) -> String {
@@ -89,8 +89,10 @@ fn format_with(src: &str, tokens: &[Token], prog: &Program, careful: bool) -> St
     f.finish()
 }
 
-/// A file from Windows keeps its line ends.
-fn with_line_ends_of(src: &str, tidy: String) -> String {
+/// A file from Windows keeps its line ends, and the mark that Notepad puts in front.
+fn as_windows_wrote(src: &str, tidy: String) -> String {
+    let mark = if src.starts_with('\u{feff}') && !tidy.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+    let tidy = format!("{mark}{tidy}");
     match src.find('\n') {
         Some(at) if src[..at].ends_with('\r') => tidy.replace("\r\n", "\n").replace('\n', "\r\n"),
         _ => tidy,
