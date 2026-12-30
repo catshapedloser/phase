@@ -3,7 +3,7 @@ on:
   push:
     branches: [windows-test]
 permissions: { contents: read }
-concurrency: { group: "windows-${{ github.ref }}", cancel-in-progress: false }
+concurrency: { group: "windows-${{ github.sha }}" }
 jobs:
   wsl:
     if: contains(github.event.head_commit.message, 'wsl')
@@ -20,3 +20,31 @@ jobs:
           wsl -d Ubuntu -u root -- bash -c "sed 's/\r//' .github/wsl-steps.sh > /tmp/steps.sh; sed 's/\r//' .github/wsl-use.sh > /tmp/use.sh; chmod 644 /tmp/*.sh"
           wsl -d Ubuntu -u ana -- bash -i /tmp/steps.sh
           wsl -d Ubuntu -u ana -- bash -ic "source /tmp/use.sh"
+  windows:
+    if: contains(github.event.head_commit.message, 'native')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: target-${{ hashFiles('crates/**', 'Cargo.lock') }}
+          restore-keys: target-
+      - name: Install
+        shell: pwsh
+        run: ./.github/win-install.ps1
+      - name: Build phasec
+        shell: pwsh
+        run: |
+          $env:Path = Get-Content "$env:RUNNER_TEMP\path.txt"
+          cargo install --locked --force --path crates/phase-cli 2>&1 | ForEach-Object { "$_" } | Select-String -NotMatch 'Compiling|Download' | Select-Object -Last 40
+      - name: Use it
+        shell: pwsh
+        run: ./.github/win-use.ps1
+      - name: The command line tools
+        if: always()
+        shell: bash
+        run: |
+          export PATH="$(cygpath -p "$(cat "$RUNNER_TEMP/path.txt")"):$PATH"
+          P=$(which phasec) JOBS=4 bash tests/tools/run.sh 2>&1 | tail -150
