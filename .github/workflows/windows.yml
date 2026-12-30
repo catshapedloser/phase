@@ -1,0 +1,47 @@
+name: Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-test]
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: What a Windows user would type
+        shell: pwsh
+        run: |
+          winget --version
+          rustup show
+          winget install --id MartinStorsjo.LLVM-MinGW.UCRT -e --accept-source-agreements --accept-package-agreements --disable-interactivity
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')
+          (Get-Command clang -All).Source
+          clang --version
+          clang -dumpmachine
+          rustup toolchain install stable-x86_64-pc-windows-gnullvm --profile minimal
+          $env:Path > $env:RUNNER_TEMP/path.txt
+      - name: Build phasec
+        shell: pwsh
+        run: |
+          $env:Path = (Get-Content $env:RUNNER_TEMP/path.txt)
+          cargo +stable-x86_64-pc-windows-gnullvm install --locked --force --path crates/phase-cli
+          phasec --version
+  wsl:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Ubuntu in WSL, from nothing
+        shell: pwsh
+        run: |
+          $env:WSL_UTF8 = 1
+          wsl --version
+          wsl --install Ubuntu --no-launch
+          wsl --list --verbose
+          wsl -d Ubuntu -u root -- bash -c "useradd -m -s /bin/bash -G sudo ana; echo 'ana ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ana; uname -a; head -2 /etc/os-release"
+          wsl -d Ubuntu -u ana --cd ~ -- bash -lc "sudo apt update -qq && sudo apt install -y -qq git clang cargo >/dev/null 2>&1; clang --version | head -1; rustc --version"
+          wsl -d Ubuntu -u ana --cd ~ -- bash -lc "git clone -q https://github.com/catshapedloser/phase && cd phase && cargo install --locked --force --path crates/phase-cli 2>&1 | tail -4"
+          wsl -d Ubuntu -u ana --cd ~ -- bash -lc "export PATH=~/.cargo/bin:`$PATH; cd ~ && phasec new hi && cd hi && phasec run && phasec test"
