@@ -8,7 +8,8 @@ use std::process::{Command, Output};
 const WINE: &str = "/usr/lib/wine/wine64";
 
 fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    // Not `canonicalize`: on Windows that gives `\\?\D:\...`, where clang finds no headers.
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
 
 fn there(program: &str) -> bool {
@@ -164,20 +165,25 @@ fn tar(name: &str, link: Option<&str>) -> Vec<u8> {
     head
 }
 
-fn cpio(name: &str) -> Vec<u8> {
-    let one = |name: &str, mode: u32, text: &[u8]| {
+fn cpio_of(entries: &[(&str, u32, &str)]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for (name, mode, text) in entries.iter().chain(&[("TRAILER!!!", 0, "")]) {
         let mut out = b"070701".to_vec();
-        for n in [1, mode, 0, 0, 1, 0, text.len() as u32, 0, 0, 0, 0, name.len() as u32 + 1, 0] {
+        for n in [1, *mode, 0, 0, 1, 0, text.len() as u32, 0, 0, 0, 0, name.len() as u32 + 1, 0] {
             out.extend_from_slice(format!("{n:08X}").as_bytes());
         }
         out.extend_from_slice(name.as_bytes());
         out.push(0);
         out.resize(out.len().next_multiple_of(4), 0);
-        out.extend_from_slice(text);
+        out.extend_from_slice(text.as_bytes());
         out.resize(out.len().next_multiple_of(4), 0);
-        out
-    };
-    [one(name, 0o100644, b"hello"), one("TRAILER!!!", 0, b"")].concat()
+        all.extend(out);
+    }
+    all
+}
+
+fn cpio(name: &str) -> Vec<u8> {
+    cpio_of(&[(name, 0o100644, "hello")])
 }
 
 fn ar(name: &str) -> Vec<u8> {
@@ -265,4 +271,32 @@ fn unpacking_stays_inside_the_folder() {
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// The same way out on a Mac and Linux: the archive makes a link, then writes a file through it.
+#[cfg(unix)]
+#[test]
+fn cpio_does_not_write_through_a_link_from_the_archive() {
+    let src = root().join("apps/phase_cpio/phase_cpio.ph");
+    if !src.exists() {
+        println!("skipped: this copy of Phase has no cpio");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("cpio");
+    let built = Command::new(env!("CARGO_BIN_EXE_phasec")).arg("build").arg(&src).arg("-o").arg(&tool).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    for (n, entries) in [
+        [("l", 0o120777, ".."), ("l/out.txt", 0o100644, "hello")],
+        [("l", 0o120777, "../out.txt"), ("l", 0o100644, "hello")],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let inside = dir.path().join(format!("inside{n}"));
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(inside.join("it"), cpio_of(entries)).unwrap();
+        Command::new(&tool).args(["-i", "-d", "-I", "it"]).current_dir(&inside).output().unwrap();
+        assert!(!dir.path().join("out.txt").exists(), "archive {n} wrote outside the folder");
+    }
 }
