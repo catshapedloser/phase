@@ -507,6 +507,13 @@ fn resolve_cache_dir() -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
+        let p = PathBuf::from(local).join("phase").join("rt_cache");
+        if fs::create_dir_all(&p).is_ok() {
+            return Some(p);
+        }
+    }
     Some(env::temp_dir().join("phase_rt_cache"))
 }
 

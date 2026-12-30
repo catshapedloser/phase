@@ -4,6 +4,7 @@ mod emit;
 mod seen;
 mod small_code;
 mod types;
+mod windows;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use thiserror::Error;
 
 pub use build_cache::{BuildCache, BuildKey, BuildOutput};
 pub use types::Target;
+pub use windows::program_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DylibLinkMode {
@@ -68,6 +70,9 @@ pub enum CodegenError {
     InvalidIr(String),
     #[error("runtime file not found: {0}")]
     RuntimeNotFound(String),
+    /// Already a whole sentence for the person at the keyboard.
+    #[error("{0}")]
+    Plain(String),
 }
 
 #[derive(Debug, Clone)]
@@ -1342,17 +1347,14 @@ fn plan_phase_runtime_part(
     plan_phase_runtime_part_with(ph_path, "", out_obj, hidden, read_stdin_ahead, opts)
 }
 
-/// `glue` is LLVM IR that goes into the same module: functions that `ph_path` declares as
-/// `extern "C"` and that can't be written in Phase yet. With glue, only the `pub fn`s can be seen
-/// from outside the object, so the others can't clash with a program's own names.
-fn plan_phase_runtime_part_with(
+/// The LLVM IR of a runtime part written in Phase, with its glue.
+fn runtime_part_ir(
     ph_path: &Path,
     glue: &str,
-    out_obj: &Path,
     hidden: bool,
     read_stdin_ahead: bool,
     opts: &CompileOptions,
-) -> Result<PhaseRuntimePart, CodegenError> {
+) -> Result<String, CodegenError> {
     let src = fs::read_to_string(ph_path)?;
     let toks = phase_lexer::tokenize(0, &src)
         .map_err(|e| CodegenError::InvalidIr(format!("lex {}: {e:?}", ph_path.display())))?;
@@ -1373,11 +1375,25 @@ fn plan_phase_runtime_part_with(
     let ir = emit_llvm_ir_with_exports(&prog, &hir, opts.target, &display, false, 2, false, true, exports)?;
     let raw_ir = stdin_room_ir(with_glue(ir, glue), read_stdin_ahead);
     let san_ir = apply_sanitize_attr(&raw_ir, opts.sanitize);
-    let final_ir = if hidden {
+    Ok(if hidden {
         mark_ir_definitions_hidden(&san_ir)
     } else {
         san_ir
-    };
+    })
+}
+
+/// `glue` is LLVM IR that goes into the same module: functions that `ph_path` declares as
+/// `extern "C"` and that can't be written in Phase yet. With glue, only the `pub fn`s can be seen
+/// from outside the object, so the others can't clash with a program's own names.
+fn plan_phase_runtime_part_with(
+    ph_path: &Path,
+    glue: &str,
+    out_obj: &Path,
+    hidden: bool,
+    read_stdin_ahead: bool,
+    opts: &CompileOptions,
+) -> Result<PhaseRuntimePart, CodegenError> {
+    let final_ir = runtime_part_ir(ph_path, glue, hidden, read_stdin_ahead, opts)?;
     let ll_path = out_obj.with_extension("ll");
 
     let mut cmd = Command::new("clang");
@@ -1519,7 +1535,36 @@ fn compile_dylib_runtime_object(
     Ok(out_obj.to_path_buf())
 }
 
+#[cfg(not(windows))]
+const NO_CLANG: &str = "Phase needs clang to finish a program, and there is none on this computer.\n\
+  On a Mac:            xcode-select --install\n\
+  On Ubuntu or Debian: sudo apt install clang";
+#[cfg(windows)]
+use windows::NO_CLANG;
+
 fn compile_native_artifact(
+    ll_ir: &str,
+    opts: &CompileOptions,
+    out_path: &Path,
+    dylib_mode: Option<DylibLinkMode>,
+    cache: Option<&dyn BuildCache>,
+    keep_program: bool,
+) -> Result<(), CodegenError> {
+    let made = make_native_artifact(ll_ir, opts, out_path, dylib_mode, cache, keep_program);
+    // "No such file" can only mean clang itself when clang can't be started at all.
+    let not_found = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match &made {
+        Err(CodegenError::Io(e))
+            if not_found(e)
+                && Command::new("clang").arg("--version").output().is_err_and(|e| not_found(&e)) =>
+        {
+            Err(CodegenError::Plain(NO_CLANG.to_string()))
+        }
+        _ => made,
+    }
+}
+
+fn make_native_artifact(
     ll_ir: &str,
     opts: &CompileOptions,
     out_path: &Path,
@@ -1532,6 +1577,9 @@ fn compile_native_artifact(
     let is_self_contained_dylib = dylib_mode == Some(DylibLinkMode::SelfContained);
     if !opts.emit_obj && !is_dylib && matches!(opts.target, Target::Wasm32 | Target::WasiP2) {
         return compile_to_wasm(ll_ir, opts.target, out_path, opts.opt_level, opts.sanitize);
+    }
+    if windows::makes_program(opts, out_path) {
+        return windows::build_program(ll_ir, opts, out_path, is_dylib, cache);
     }
     if opts.emit_obj || opts.target != Target::host() {
         return compile_to_object_with_standalone_trap(

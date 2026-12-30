@@ -185,7 +185,7 @@ struct NumberedTest<'a> {
 impl NumberedTest<'_> {
     /// The file its program is started as. A joint program finds the number in it.
     fn program(&self, dir: &Path) -> PathBuf {
-        dir.join(format!("test_{}_{}", self.number, self.name))
+        dir.join(format!("test_{}_{}{}", self.number, self.name, std::env::consts::EXE_SUFFIX))
     }
 }
 

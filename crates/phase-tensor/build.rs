@@ -9,6 +9,12 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
+    // Windows has no C library with what these files need. Nothing in phasec calls them, only the
+    // tests of this crate do, and those don't run there.
+    if target_os == "windows" {
+        return;
+    }
+
     let cc = env::var("CC").unwrap_or_else(|_| {
         if target_os == "macos" {
             "clang".to_string()

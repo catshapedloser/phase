@@ -42,7 +42,7 @@ pub fn clang_on_path() -> bool {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let cand = dir.join("clang");
+        let cand = dir.join(format!("clang{}", std::env::consts::EXE_SUFFIX));
         if is_executable_file(&cand) {
             return true;
         }

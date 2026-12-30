@@ -4,6 +4,31 @@ pub mod mpo_linear;
 pub mod mps;
 pub mod quantized;
 
+/// Stand-ins for the functions in C, which this crate leaves out on Windows (see `build.rs`).
+/// `phasec` only plans contractions and calls none of them.
+#[cfg(windows)]
+mod not_on_windows {
+    macro_rules! not_on_windows {
+        ($($name:ident)*) => {$(
+            #[unsafe(no_mangle)]
+            extern "C" fn $name() {
+                eprintln!(concat!(stringify!($name), " isn't there on Windows yet"));
+                std::process::abort()
+            }
+        )*};
+    }
+    not_on_windows! {
+        phase_region_enter phase_region_alloc phase_region_reset phase_region_exit phase_par_for
+        phase_sme2_sgemm phase_sme2_dgemm phase_tensor_sgemm_tn phase_tensor_c64_qr
+        phase_tensor_c64_svd phase_mps_zeros phase_mps_from_product phase_mps_from_bits
+        phase_mps_clone phase_mps_free phase_mps_move_center phase_mps_apply_1q
+        phase_mps_apply_2q_svd phase_mps_apply_2q_pair phase_mps_expectation_local
+        phase_mps_exp_zz phase_mps_bond_entropy phase_mps_truncation_error
+        phase_mps_max_bond_dim phase_mps_peak_bytes phase_mps_inner_product phase_mps_to_dense
+        phase_mps_vqe_grad
+    }
+}
+
 use std::ffi::c_void;
 use std::fmt;
 

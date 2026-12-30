@@ -2208,6 +2208,7 @@ fn run_cli() -> Result<i32, String> {
                 }
             };
             let tgt = parse_target(&target)?;
+            let out = if dylib || emit_obj { out } else { phase_codegen::program_path(tgt, &out) };
             if !dylib && !emit_obj && link_c.is_empty() && !sanitize && emit_abi.is_none() && emit_wit.is_none() {
                 if let Some((codegen_ms, link_ms)) =
                     phase_back_bridge::try_build_with_phase_back(&prog, &hir, tgt, &out)?
@@ -2593,7 +2594,7 @@ fn run_cli() -> Result<i32, String> {
             )?;
             let codegen_ms = t_cg.elapsed().as_secs_f64() * 1e3;
             let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-            let bin = tmp.path().join("phase_run_bin");
+            let bin = tmp.path().join(format!("phase_run_bin{}", std::env::consts::EXE_SUFFIX));
             let opts = CompileOptions {
                 target: Target::host(),
                 opt_level,
@@ -2872,7 +2873,7 @@ fn run_cli() -> Result<i32, String> {
                                             )
                                             .map_err(|e| e.to_string())?;
                                             let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-                                            let bin = tmp.path().join("phase_watch_bin");
+                                            let bin = tmp.path().join(format!("phase_watch_bin{}", std::env::consts::EXE_SUFFIX));
                                             let opts = CompileOptions {
                                                 target: Target::host(),
                                                 opt_level,

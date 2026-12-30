@@ -26,7 +26,7 @@ pub fn clang_supports_gep_nuw() -> bool {
 
 fn probe_clang_gep_nuw(clang_bin: &str) -> bool {
     let Ok(mut child) = Command::new(clang_bin)
-        .args(["-x", "ir", "-", "-c", "-Wno-override-module", "-o", "/dev/null"])
+        .args(["-x", "ir", "-", "-c", "-Wno-override-module", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
