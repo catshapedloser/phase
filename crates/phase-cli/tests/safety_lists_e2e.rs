@@ -160,6 +160,25 @@ fn judge(name: &str) -> (&'static str, String) {
     if kind == "refused" {
         return ("let-in", "it was built".into());
     }
+    if kind == "stops" {
+        if let Some(range) = src.lines().nth(1).and_then(|l| l.strip_prefix("// args:")).map(str::trim) {
+            if let Some((lo, hi)) = range.split_once("..") {
+                if let (Ok(lo), Ok(hi)) = (lo.trim().parse::<i64>(), hi.trim().parse::<i64>()) {
+                    for a in lo..=hi {
+                        let (ok, out, err) = run(Command::new(&exe).arg(a.to_string()), dir, 20);
+                        if ok == Some(false) && err.contains(want) {
+                            continue;
+                        }
+                        if ok == Some(false) {
+                            return ("other-stop", format!("arg {a}: {}", first_line(&err)));
+                        }
+                        return ("runs-on", format!("arg {a} printed {:?}", first_line(&out)));
+                    }
+                    return ("right", String::new());
+                }
+            }
+        }
+    }
     let (ok, out, err) = run(&mut Command::new(&exe), dir, 20);
     match kind {
         "stops" if ok == Some(false) && err.contains(want) => ("right", String::new()),

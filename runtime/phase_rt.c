@@ -1184,44 +1184,25 @@ static void phase_pool_init_once(void) {
     }
 }
 
+static _Atomic int64_t g_phase_owner_pid = 0;
+
 static void phase_dispatch_apply(size_t count, void *ctx, void (*fn)(void *, size_t)) {
-    if (count == 0u) {
-        return;
-    }
-    if (count == 1u) {
-        fn(ctx, 0u);
-        return;
-    }
-    if (phase_resolve_nthreads() <= 1u) {
-        for (size_t i = 0u; i < count; ++i) {
-            fn(ctx, i);
-        }
-        return;
-    }
-#ifdef __APPLE__
-    if (phase_use_gcd_env()) {
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-        dispatch_apply_f(count, q, ctx, fn);
-        return;
-    }
+    if (count == 0u) return;
+    if (count == 1u) { fn(ctx, 0u); return; }
+#ifndef _WIN32
+    int64_t pid = (int64_t)getpid(), exp = 0;
+    int64_t owner = atomic_load_explicit(&g_phase_owner_pid, memory_order_relaxed);
+    if (owner == 0) { atomic_compare_exchange_strong_explicit(&g_phase_owner_pid, &exp, pid, memory_order_relaxed, memory_order_relaxed); owner = pid; }
+    if (owner != pid) { g_in_phase_worker = 0; g_phase_pool.num_workers = 0u; goto run_inline; }
 #endif
-    /* Re-entrant call from inside a worker or active dispatch: run inline to prevent deadlock */
-    if (g_in_phase_worker) {
-        for (size_t i = 0u; i < count; ++i) {
-            fn(ctx, i);
-        }
-        return;
-    }
-
+    if (phase_resolve_nthreads() <= 1u) goto run_inline;
+#ifdef __APPLE__
+    if (phase_use_gcd_env()) { dispatch_apply_f(count, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ctx, fn); return; }
+#endif
+    if (g_in_phase_worker) goto run_inline;
     pthread_once(&g_phase_pool.init_once, phase_pool_init_once);
-
     size_t active_workers = g_phase_pool.num_workers;
-    if (active_workers == 0u) {
-        for (size_t i = 0u; i < count; ++i) {
-            fn(ctx, i);
-        }
-        return;
-    }
+    if (active_workers == 0u) goto run_inline;
 
     size_t active_nthreads = active_workers + 1u;
     size_t batch = 0u;
@@ -1263,6 +1244,9 @@ static void phase_dispatch_apply(size_t count, void *ctx, void (*fn)(void *, siz
     }
 
     pthread_mutex_unlock(&g_phase_pool.caller_mu);
+    return;
+run_inline:
+    for (size_t i = 0u; i < count; ++i) fn(ctx, i);
 }
 
 void phase_par_for(size_t count, void *ctx, void (*fn)(void *ctx, size_t idx)) {

@@ -63,6 +63,7 @@ pub fn base_agent_spec_attributes() -> Vec<String> {
         "#orig_sym(\"...\")",
         "#test",
         "#pure",
+        "#link_name(\"...\")",
     ]
     .into_iter()
     .map(String::from)

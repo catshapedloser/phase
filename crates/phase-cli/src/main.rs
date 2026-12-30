@@ -303,6 +303,10 @@ fn native_exports(
         if item.span.start as usize >= raw_src.len() {
             continue;
         }
+        // The graphics chip or the browser runs these. Nobody calls them in the module.
+        if item.attrs.iter().any(|a| matches!(a.name.as_str(), "gpu" | "page")) && target.is_wasm32() {
+            continue;
+        }
         match &item.body {
             ItemBody::Fn(f) if f.sig.name == "main" || is_abi_exported_fn(item, f, dylib) => {
                 names.insert(f.sig.name.clone());
@@ -1357,6 +1361,9 @@ enum Cmd {
         sanitize: bool,
         #[arg(long = "opt-level", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=3))]
         opt_level: u8,
+        /// Make the smallest file instead of the fastest one
+        #[arg(long, conflicts_with = "opt_level")]
+        small: bool,
         #[arg(long, conflicts_with = "dylib")]
         emit_obj: bool,
         #[arg(long, conflicts_with = "emit_obj")]
@@ -2170,6 +2177,7 @@ fn run_cli() -> Result<i32, String> {
             target,
             sanitize,
             opt_level,
+            small,
             emit_obj,
             dylib,
             host_plugin,
@@ -2181,6 +2189,7 @@ fn run_cli() -> Result<i32, String> {
             if host_plugin && !dylib {
                 return Err("`--host-plugin` requires `--dylib`".to_string());
             }
+            let opt_level = if small { phase_codegen::OPT_SMALL } else { opt_level };
             let t_all = std::time::Instant::now();
             let (display_name, raw_src) = read_source_arg(&file)?;
             let fp_opt = if file == Path::new("-") {

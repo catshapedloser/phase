@@ -1516,7 +1516,8 @@ impl<'a> Pass<'a> {
             Step::Renew(to, parts) => {
                 let place = held(st, *to);
                 for l in place.iter().filter(|l| l.stale == 0) {
-                    let c = self.cause(
+                    let c = self.cause_code(
+                        "E_BORROW_ALIAS",
                         format!(
                             "{} gets a new value on line {line}, which frees the old one",
                             self.name_of(l.owner)
@@ -1686,7 +1687,8 @@ impl<'a> Pass<'a> {
     }
 
     fn handed(&mut self, who: &str, to: &str, line: u32) -> u32 {
-        self.cause(
+        self.cause_code(
+            "E_BORROW_ALIAS",
             format!("{who} is handed over to `{to}` on line {line}, which frees it"),
             "lend it with `&` instead, or finish with the view first",
         )

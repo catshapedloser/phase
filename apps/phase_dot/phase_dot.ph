@@ -1181,14 +1181,14 @@ fn count_all_crossings_csr(
             let mut leq: i64 = 0i64
             while idx > 0usize {
               leq = leq + (bit[idx] as i64)
-              idx = idx - (idx & (0usize - idx))
+              idx = idx - (idx & wrapping_sub(0usize, idx))
             }
             cross = cross + (total_seen - leq)
           }
           let mut uidx: usize = vp1
           while uidx > 0usize && uidx < bsz {
             bit[uidx] = bit[uidx] + 1i32
-            uidx = uidx + (uidx & (0usize - uidx))
+            uidx = uidx + (uidx & (wrapping_sub(0usize, uidx)))
           }
           total_seen = total_seen + 1i64
         }
@@ -1205,7 +1205,7 @@ fn count_all_crossings_csr(
             let mut leq: i64 = 0i64
             while idx > 0usize {
               leq = leq + (bit[idx] as i64)
-              idx = idx - (idx & (0usize - idx))
+              idx = idx - (idx & wrapping_sub(0usize, idx))
             }
             cross = cross + (total_seen - leq)
           }
@@ -1220,7 +1220,7 @@ fn count_all_crossings_csr(
         let mut idx: usize = (pending_v[k] as usize) & 2047usize
         while idx > 0usize && idx < bsz {
           bit[idx] = bit[idx] + 1i32
-          idx = idx + (idx & (0usize - idx))
+          idx = idx + (idx & wrapping_sub(0usize, idx))
         }
         total_seen = total_seen + 1i64
       }

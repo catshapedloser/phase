@@ -886,7 +886,7 @@ fn hmac_sha256_ws(
 // ============================================================================
 
 fn pad4(len: usize) -> usize {
-  (len + 3usize) & (0usize - 4usize)
+  (len + 3usize) & wrapping_sub(0usize, 4usize)
 }
 
 // RFC 1982 serial number arithmetic: true if a < b in 32-bit TSN space

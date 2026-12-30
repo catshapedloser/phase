@@ -261,7 +261,7 @@ fn k1_scan_128(buf: &[u8], off: usize) -> (u64, u64, u64, u64, u32)
     cq = cq + q1
     cw = cw + w1
     cu = cu + u1
-    cx = cx ^ (b & (0u8 - s1))
+    cx = cx ^ (b & wrapping_sub(0u8, s1))
   }
   (cs as u64, cq as u64, cw as u64, cu as u64, cx as u32)
 }
@@ -296,7 +296,7 @@ fn k1_scan_slice(buf: &[u8], off: usize, len: usize) -> u64
     n_quote = n_quote + (q1 as u64)
     n_ws = n_ws + (w1 as u64)
     n_utf8 = n_utf8 + (u1 as u64)
-    x_acc = x_acc ^ ((b & (0u8 - s1)) as u32)
+    x_acc = x_acc ^ ((b & wrapping_sub(0u8, s1)) as u32)
     pos = pos + 1usize
   }
   let mut h: u64 = FNV_OFFSET

@@ -19,10 +19,9 @@ Phase changes every week. Learn it from this repository only, never from memory 
 - Numbers need no suffix: write `0`, not `0usize`.
 - Growing list: `let mut xs = []`, `xs.push(3)`. Word map: `let mut m = map()`, `m["tea"] += 1`.
 - Lists hold numbers, text or your own structs: `pets.push(Pet("Rex", 12.5))`. In a function's first line the type is `List<i64>`, `List<str>` or `List<Pet>`, and `&mut List<Pet>` to change it. `&mut [Pet]` can't grow.
-- A function that takes text says `name: &[u8]`. That accepts text in quotes, typed text and pieces of a split. `str` accepts only text written in the code.
-- A struct can't hold typed or split text yet. Keep it in a list and store its place.
+- `str` is any text: quoted, typed, or a piece of a split. Use it for inputs, answers and struct fields: `struct Pet { name: str, age: i64 }`, then `Pet(part[0], part[1].int())`.
 - `if let M::Some(v) = f()` works on your own enums. There's no `i64?`, `?`, default inputs, async or channels yet.
-- A closure can read outside variables. Changing one changes a copy, so use a `for` loop for totals.
+- A closure can read outside variables but not change them. Use a `for` loop for totals.
 - `par for` may only write to its own place, such as `out[i]`. Use `par reduce(+, 0)` for sums.
 - Scratch memory: `region r { let buf = alloc<i64>(n) in r }`. Nothing from `r` may leave it.
 - Reserved words can't be names: `table`, `region`, `lin`, `aff`, `copy`, `tensor`, `contract`, `alloc`.

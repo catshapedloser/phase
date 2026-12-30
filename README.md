@@ -42,7 +42,7 @@ cargo install --locked --force --path crates/phase-cli
 
 That takes a few minutes and gives you one command, `phasec`. Keep the folder: `phasec` reads its library from there. To get a newer Phase, run `git pull` there and install again. To remove it, run `cargo uninstall phase-cli` and delete the folder.
 
-On Windows, use Ubuntu inside WSL. Nobody has tested that yet.
+On Windows, Phase runs in Ubuntu, which Windows can install for you: [the steps](docs/WINDOWS.md). It doesn't run on Windows without Ubuntu yet.
 
 ## Your first program
 
@@ -90,7 +90,7 @@ phasec build --opt-level 2 hello.ph -o hello
 
 ## What doesn't yet
 
-- Some unsafe programs still get past the checker. The full list is in [tests/safety/known.txt](tests/safety/known.txt).
+- Some unsafe programs still get past the checker. The ones we know of are in [tests/safety/known.txt](tests/safety/known.txt).
 - The compiler is written in Rust and uses clang for the last step. [One written in Phase](bootstrap) is under way.
 - `?` on errors, a built-in maybe type, async and channels are missing.
 

@@ -537,6 +537,15 @@ impl RewriteRule for IntConstFold {
 /// Integer-only pure algebraic identities (`x + 0 -> x`, `x * 1 -> x`, `x * 0 -> 0`, `x - x -> 0`,
 /// `x << 0 -> x`, `-(-x) -> x`, `x + (-x) -> 0`, `0 - x -> -x`, `x * (-1) -> -x`, `x - (-y) -> x + y`,
 /// `x + (-y) -> x - y`, `x / 1 -> x`, `x % 1 -> 0`, `x + x -> x << 1`, `a*c +/- b*c -> (a +/- b)*c`).
+fn class_is_trap_free_int_leaf(eg: &EGraph, cid: EClassId) -> bool {
+    eg.class(eg.find(cid)).is_some_and(|c| {
+        !c.nodes.is_empty()
+            && c.nodes
+                .iter()
+                .all(|n| matches!(n.op, PhaseOp::Var(_) | PhaseOp::ConstInt { .. }))
+    })
+}
+
 pub struct IntAlgebraicIdentity;
 
 impl RewriteRule for IntAlgebraicIdentity {
@@ -724,7 +733,7 @@ impl RewriteRule for IntAlgebraicIdentity {
                                 ENode::new(PhaseOp::Neg, vec![b], node.ty).with_effect(node.effect_mask);
                             neg.hir_node = node.hir_node;
                             new_nodes.push((cid, neg, node.hir_node, "0 - x -> -x"));
-                        } else if fa == fb && class_is_reorderable_pure(eg, a) {
+                        } else if fa == fb && class_is_reorderable_pure(eg, a) && (!signed || class_is_trap_free_int_leaf(eg, a)) {
                             if !class_has_int_const_val(eg, cid, 0, signed, bits) {
                                 const_zeros.push((cid, signed, bits, node.hir_node, "x - x -> 0"));
                             }

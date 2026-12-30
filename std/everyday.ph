@@ -510,8 +510,11 @@ pub fn save_lines(name: &[u8], xs: &StrList) {
   save_file(name, &sb_bytes(&out))
 }
 
-/// Takes one thing off a list. The ones after it move up.
-pub fn remove(xs: &mut StrList, at: usize) {
+/// Takes one thing off a list. The ones after it move up. The compiler knows this one from a
+/// `remove` of the program's own by its `__from`, and picks `take_off` for lists of other things.
+pub fn remove(__from: &mut StrList, at: usize) { __phase_std_take_off(__from, at) }
+
+pub fn __phase_std_take_off(xs: &mut StrList, at: usize) {
   if at >= xs.n { __phase_std_stop("can't remove number {at}, the list has {xs.n}") }
   let mut kept = sl_new()
   for i in 0..xs.n {
@@ -538,3 +541,6 @@ pub fn split_once_bytes(s: &[u8], sep: str) -> StrList {
   sl_push(&mut out, tail.as_flat())
   out
 }
+
+/// A text of its own, for a program that has a `format` of its own.
+pub fn __phase_std_own(s: &[u8]) -> tensor<u8>[0] { slice_copy(s, 0, s.len) }

@@ -253,7 +253,7 @@ fn ct_eq_bytes(a: &[u8], a_off: usize, b: &[u8], b_off: usize, n: usize) -> bool
   for i in 0usize..n {
     diff = diff | ((a[a_off + i] ^ b[b_off + i]) as u32)
   }
-  let nz: u32 = (diff | (0u32 - diff)) >> 31u32
+  let nz: u32 = (diff | wrapping_sub(0u32, diff)) >> 31u32
   nz == 0u32
 }
 

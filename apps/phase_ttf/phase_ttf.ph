@@ -1796,7 +1796,7 @@ fn build_synthetic_ttf(out: &mut [u8], use_long_loca: bool, use_fmt12: bool) -> 
 
     let mut cmap_len: usize = f4_off + f4_len
     if use_fmt12 {
-      let f12_off: usize = (cmap_len + 3usize) & (0usize - 4usize)
+      let f12_off: usize = (cmap_len + 3usize) & wrapping_sub(0usize, 4usize)
       write_u16_be(t_cmap, 12usize, 3u32)
       write_u16_be(t_cmap, 14usize, 10u32)
       write_u32_be(t_cmap, 16usize, f12_off as u32)
@@ -1862,7 +1862,7 @@ fn build_synthetic_ttf(out: &mut [u8], use_long_loca: bool, use_fmt12: bool) -> 
     for t in 0usize..8usize {
       offs[t] = cur
       let ln: usize = lens[t]
-      let pad_len: usize = (ln + 3usize) & (0usize - 4usize)
+      let pad_len: usize = (ln + 3usize) & wrapping_sub(0usize, 4usize)
       if cur + pad_len > out.len() || cur + ln > out.len() { return 0usize }
       for j in 0usize..ln {
         let dst: usize = cur + j

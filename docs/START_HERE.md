@@ -160,7 +160,34 @@ Mochi paid $8.00
 
 `[]` or `list()` starts an empty list, `push` adds one more, and `xs[0] = 5` or `xs[0] += 1` changes one. A list holds one kind of thing: numbers, numbers with a point, or texts.
 
-`map()` keeps a number for each word. `spent["Rex"] = 2` sets it and `+=` adds to it, starting from 0. `spent.has("Rex")` asks if it's there. `for (name, total) in spent` goes through it in the order things went in, and `spent.most_first()` puts the biggest number first.
+`map()` keeps a number for each word. `spent["Rex"] = 2` sets it and `+=` adds to it, starting from 0. `spent.has("Rex")` asks if it's there. `for (name, total) in spent` goes through it in the order things went in, and `spent.most_first()` puts the biggest number first. Put texts in, as in `phone["Rex"] = "555-0101"`, and it keeps a text for each word instead.
+
+## Keep things together
+
+```rust contacts.ph
+struct Contact { name: str, phone: str, calls: i64 }
+
+let mut people = []
+for line in read_lines("contacts.txt") {
+  let part = line.split(", ")
+  people.push(Contact(part[0], part[1], part[2].int()))
+}
+people.push(Contact(ask("New name? "), ask("Phone? "), 0))
+people[0].calls += 1
+people[0].name = format("{people[0].name} the dog")
+
+for p in people.sorted_by(|p| p.name) { println("{p.name}: {p.phone}, {p.calls} calls") }
+```
+
+```text typed: Bean, 555-0142
+New name? Bean
+Phone? 555-0142
+Bean: 555-0142, 0 calls
+Mochi: 555-0199, 12 calls
+Rex the dog: 555-0101, 4 calls
+```
+
+A `struct` keeps a few things under one name. `str` is any text: one you wrote, one that was typed, or one from a file. `people[0].name` is one part of one contact, and you can change it. A list of your own things sorts, filters and shrinks like any other.
 
 ## One letter at a time
 
@@ -208,7 +235,7 @@ No import needed for any of these.
 | `save_file("a.txt", &text)` | Nothing, but the file now holds `text` |
 | `read_lines("a.txt")`, `save_lines("a.txt", &list)` | The same, one line at a time |
 | `file_exists("a.txt")` | true or false |
-| `[]`, `xs.push(5)`, `remove(&mut xs, 0)` | An empty list, one more thing on it, one text off it |
+| `[]`, `xs.push(5)`, `remove(&mut xs, 0)` | An empty list, one more thing on it, one thing off it |
 | `xs[0]`, `xs[0] = 5`, `xs.len()` | One thing from a list, a new thing in its place, and how many there are |
 | `map()`, `m["tea"] += 1`, `m.has("tea")` | A number for each word: an empty one, one more for tea, whether tea is there |
 | `for (word, n) in m`, `m.most_first()` | Go through a map, and the same map with the biggest number first |

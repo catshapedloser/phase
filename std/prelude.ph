@@ -8,8 +8,8 @@ use std::math::{round_to, is_finite, add_checked, clamp_i64};
 use std::text::{slice_copy, trim_bytes, trim_end_bytes, trim_start_bytes, trim_end_ws, strip_prefix_bytes, strip_suffix_bytes, count_matches, replace_all, expandtabs, zfill, pad_right, keep_digits, collapse_spaces, reverse_words, after_last, utf8_first_cp, is_palindrome, TextLines, TextLines__line, TextLines__is_sorted, TextLines__longest, TextLines__count_cp, index_lines, text_lines, line, next_line, next_word, next_field, skip_ws, end_of, utf8_next, utf8_len, utf8_count, utf8_reverse, try_saturating_int, without};
 use std::text::{__phase_std_text_upper, __phase_std_text_lower, __phase_std_text_reverse, __phase_std_text_next, __phase_std_text_size, __phase_std_text_encode};
 use std::fs::{file_exists};
-use std::collections::{StrBuf, sb_new, sb_push, sb_push_ch, sb_push_bytes, sb_push_str, sb_push_int, sb_pop, sb_last, sb_at, sb_clear, sb_bytes, VecI64, vi_new, vi_push, vi_pop, vi_get, vi_set, vi_sort, vi_sort_pairs, vi_join, arr_join_ints, cmp_ints, __phase_std_vi_sort, vi_sum, vi_bsearch, VecF64, vf_new, vf_push, vf_pop, vf_get, StrList, sl_new, sl_push, sl_push_str, sl_drop_last, sl_get, sl_index_of, sl_contains, sl_join, count_up, sort_up_f64, sort_names_list, StrMapF64, fm_new, fm_find, fm_get, fm_set, StrMapI64, sm_new, sm_find, sm_has, sm_get, sm_set, sm_add, sm_key, sm_val, sm_sort_freq, sm_sort_keys, StrSet, ss_new, ss_has, ss_add, ss_inter_len, ss_diff_len, StrGroups, sg_new, sg_add, sg_key, sg_joined, Grid, grid_new, grid_get, grid_set, grid_neighbors, JsonKV, json_parse, json_key, json_val, json_get, MinHeap, heap_new, heap_push, heap_pop, heap_len, DequeI64, dq_new, dq_push, dq_pop, dq_len, OrderedMapI64, omap_new, omap_has, omap_get, omap_set, omap_move_end, omap_pop_first, omap_len, Vec2I64, v2_new, v2_push, v2_row, sm_slice, ss_from_list, StrPairs, sl_pairs, PairsI64, pi_new, pi_push, pi_sort, pi_get, pi_slice, pi_from};
-use std::everyday::{__phase_std_text_at, __phase_std_text_find, __phase_std_text_split, ask, read_line, read_file, save_file, read_lines, save_lines, remove, split_lines, split_words, split_fields, parse_ints, parse_nums, split_nums_bytes, str_or_default, to_lower, to_upper, to_alnum_lower, extract_alnum_words, reverse_bytes, sort_bytes, format_hex, ascii_preview, format_base, count_freqs, count_words, count_char, repeat_char, first_field, filter_bytes_in, cli_args, flag_str, flag_int, flag_bool, hex_encode, hex_decode, try_hex_decode, base64_encode, split_once_bytes};
+use std::collections::{StrBuf, sb_new, sb_push, sb_push_ch, sb_push_bytes, sb_push_str, sb_push_int, sb_pop, sb_last, sb_at, sb_clear, sb_bytes, VecI64, vi_new, vi_push, vi_pop, vi_get, vi_set, vi_sort, vi_sort_pairs, vi_join, arr_join_ints, cmp_ints, __phase_std_vi_sort, vi_sum, vi_bsearch, VecF64, vf_new, vf_push, vf_pop, vf_get, StrList, sl_new, sl_push, sl_push_str, sl_drop_last, sl_get, sl_index_of, sl_contains, sl_join, count_up, sort_up_f64, sort_names_list, StrMapF64, fm_new, fm_find, fm_get, fm_set, StrMapStr, tm_new, tm_find, tm_get, tm_set, tm_val, StrMapI64, sm_new, sm_find, sm_has, sm_get, sm_set, sm_add, sm_key, sm_val, sm_sort_freq, sm_sort_keys, StrSet, ss_new, ss_has, ss_add, ss_inter_len, ss_diff_len, StrGroups, sg_new, sg_add, sg_key, sg_joined, Grid, grid_new, grid_get, grid_set, grid_neighbors, JsonKV, json_parse, json_key, json_val, json_get, MinHeap, heap_new, heap_push, heap_pop, heap_len, DequeI64, dq_new, dq_push, dq_pop, dq_len, OrderedMapI64, omap_new, omap_has, omap_get, omap_set, omap_move_end, omap_pop_first, omap_len, Vec2I64, v2_new, v2_push, v2_row, sm_slice, ss_from_list, StrPairs, sl_pairs, PairsI64, pi_new, pi_push, pi_sort, pi_get, pi_slice, pi_from};
+use std::everyday::{__phase_std_text_at, __phase_std_text_find, __phase_std_text_split, ask, read_line, read_file, save_file, read_lines, save_lines, __phase_std_own, __phase_std_take_off, remove, split_lines, split_words, split_fields, parse_ints, parse_nums, split_nums_bytes, str_or_default, to_lower, to_upper, to_alnum_lower, extract_alnum_words, reverse_bytes, sort_bytes, format_hex, ascii_preview, format_base, count_freqs, count_words, count_char, repeat_char, first_field, filter_bytes_in, cli_args, flag_str, flag_int, flag_bool, hex_encode, hex_decode, try_hex_decode, base64_encode, split_once_bytes};
 use std::lists::{__phase_std_need, is_int, is_float, Ints__sum, Ints__min, Ints__max, Ints__mean, Ints__sorted, Ints__median, Ints__reversed, Ints__first, Ints__last, Ints__count, Ints__has, Ints__map, Ints__filter, Ints__any, Ints__all, Ints__shown, Floats__shown, StrList__shown, Strs__shown, VecI64__shown, VecF64__shown, Ints__order, Floats__order, StrList__order, Ints__sorted_by, VecI64__sorted_by, VecI64__sum, VecI64__min, VecI64__max, VecI64__mean, VecI64__median, VecI64__first, VecI64__last, VecI64__count, VecI64__has, VecI64__sorted, VecI64__reversed, VecI64__map, VecI64__filter, VecI64__any, VecI64__all, Floats__sum, Floats__min, Floats__max, Floats__mean, Floats__sorted, Floats__median, Floats__last, Floats__map, VecF64__sum, VecF64__min, VecF64__max, VecF64__mean, VecF64__sorted, VecF64__median, VecF64__last, VecF64__map, Bools__count, StrList__last, StrList__first, StrList__has, StrList__count, StrList__map, StrList__filter, StrList__any, StrList__all, StrList__trimmed, StrList__set, StrList__reversed, StrList__sorted, Strs__list, Strs__counts, Strs__has, Strs__sorted, Strs__join, Bytes__map, Bytes__filter, Bytes__any, Bytes__all, Bytes__count, Bytes__repeat, Bytes__take, Bytes__runs, Bytes__before, Bytes__after, Bytes__letters, StrMapI64__most_first, StrMapF64__most_first, StrSet__len, StrGroups__len, grid_of, Grid__draw, Grid__sum, int, float, ints, units, money};
 use std::url::{Url, parse_url};
 use std::regex::{RegexProg, re_compile, regex_match, regex_findall};
@@ -201,6 +201,10 @@ pub fn map() -> StrMapI64 {
 
 pub fn fmap() -> StrMapF64 {
   fm_new()
+}
+
+pub fn tmap() -> StrMapStr {
+  tm_new()
 }
 
 pub fn groups() -> StrGroups {
@@ -430,6 +434,7 @@ pub fn cmp_nums(a: &tensor<i64>[0], b: &tensor<i64>[0]) -> i64 {
 
 // --- Pure-Phase Inherent Methods (`Type__method` / `Type__index`) ---
 
+pub fn StrList__take_off(xs: &mut StrList, at: usize) { __phase_std_take_off(xs, at) }
 pub fn StrList__len(xs: &StrList) -> usize { xs.n }
 pub fn StrList__push(xs: &mut StrList, s: &[u8]) { sl_push(xs, s) }
 pub fn StrList__push_str(xs: &mut StrList, s: str) { sl_push_str(xs, s) }
@@ -487,6 +492,11 @@ pub fn VecI64__set(v: &mut VecI64, i: usize, x: i64) {
   if i >= v.n { __phase_std_stop("can't change number {i as i64}, the list has {v.n}") }
   vi_set(v, i, x)
 }
+pub fn VecI64__take_off(v: &mut VecI64, i: usize) {
+  if i >= v.n { __phase_std_stop("can't remove number {i}, the list has {v.n}") }
+  for j in i + 1..v.n { vi_set(v, j - 1, vi_get(v, j)) }
+  v.n -= 1
+}
 pub fn VecI64__sort(v: &mut VecI64) { vi_sort(v) }
 pub fn VecI64__sort_pairs(a: &mut VecI64, b: &mut VecI64) { vi_sort_pairs(a, b) }
 pub fn VecI64__bsearch(v: &VecI64, q: i64) -> i64 { vi_bsearch(v, q) }
@@ -507,6 +517,12 @@ pub fn VecF64__set(v: &mut VecF64, i: usize, x: f64) {
   if i >= v.n { __phase_std_stop("can't change number {i as i64}, the list has {v.n}") }
   let mut d = v.data.as_flat_mut()
   d[i] = x
+}
+pub fn VecF64__take_off(v: &mut VecF64, i: usize) {
+  if i >= v.n { __phase_std_stop("can't remove number {i}, the list has {v.n}") }
+  let mut all = v.data.as_flat_mut()
+  for j in i + 1..v.n { all[j - 1] = all[j] }
+  v.n -= 1
 }
 
 pub fn StrBuf__len(b: &StrBuf) -> usize { b.n }
@@ -606,6 +622,13 @@ pub fn StrMapF64__set(m: &mut StrMapF64, k: &[u8], v: f64) { fm_set(m, k, v) }
 pub fn StrMapF64__add(m: &mut StrMapF64, k: &[u8], d: f64) { fm_set(m, k, fm_get(m, k) + d) }
 pub fn StrMapF64__key(m: &StrMapF64, i: usize) -> tensor<u8>[0] { sl_get(&m.keys, i) }
 pub fn StrMapF64__val(m: &StrMapF64, i: usize) -> f64 { vf_get(&m.vals, i) }
+pub fn StrMapStr__len(m: &StrMapStr) -> usize { m.keys.n }
+pub fn StrMapStr__has(m: &StrMapStr, k: &[u8]) -> bool { tm_find(m, k) >= 0 }
+pub fn StrMapStr__get(m: &StrMapStr, k: &[u8]) -> tensor<u8>[0] { tm_get(m, k) }
+pub fn StrMapStr__index(m: &StrMapStr, k: &[u8]) -> tensor<u8>[0] { tm_get(m, k) }
+pub fn StrMapStr__set(m: &mut StrMapStr, k: &[u8], v: &[u8]) { tm_set(m, k, v) }
+pub fn StrMapStr__key(m: &StrMapStr, i: usize) -> tensor<u8>[0] { sl_get(&m.keys, i) }
+pub fn StrMapStr__val(m: &StrMapStr, i: usize) -> tensor<u8>[0] { tm_val(m, i) }
 pub fn StrMapI64__slice(m: &StrMapI64, lo: usize, hi: usize) -> StrMapI64 { sm_slice(m, lo, hi) }
 
 pub fn PairsI64__len(p: &PairsI64) -> usize { p.n }

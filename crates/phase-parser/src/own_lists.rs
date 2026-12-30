@@ -35,6 +35,8 @@ pub(crate) enum Row {
     Flat { ty: String, zero: String },
     /// Text the program made.
     Text,
+    /// A struct that owns text itself, in a list of its own.
+    Thing(String),
 }
 
 /// The structs and enums a program has.
@@ -69,13 +71,23 @@ impl Things {
 
     /// How a list keeps each field of `thing`, or `None` when a list can't hold it.
     pub(crate) fn rows(&self, thing: &str) -> Option<Vec<(String, Row)>> {
+        self.rows_within(thing, 0)
+    }
+
+    fn rows_within(&self, thing: &str, depth: usize) -> Option<Vec<(String, Row)>> {
         let fields = self.structs.get(thing).filter(|f| !f.is_empty())?;
         fields
             .iter()
             .map(|(name, ty)| {
-                let row = match is_text(ty) {
-                    true => Row::Text,
-                    false => Row::Flat { ty: written(ty)?, zero: self.zero(ty, 0)? },
+                let row = match (is_text(ty), self.zero(ty, 0)) {
+                    (true, _) => Row::Text,
+                    (_, Some(zero)) => Row::Flat { ty: written(ty)?, zero },
+                    _ if ty.mode.is_some() || ty.region.is_some() || depth > 8 => return None,
+                    _ => {
+                        let inner = written(ty)?;
+                        self.rows_within(&inner, depth + 1)?;
+                        Row::Thing(inner)
+                    }
                 };
                 Some((name.clone(), row))
             })
@@ -125,6 +137,21 @@ impl Things {
                 lists.entry(thing).or_default().insert(action);
             }
         }
+        // A list of things that hold things keeps those in a list too.
+        let mut left: Vec<String> = lists.keys().map(|t| t.to_string()).collect();
+        let mut inner = BTreeSet::new();
+        while let Some(thing) = left.pop() {
+            for (_, row) in self.rows(&thing).unwrap_or_default() {
+                if let Row::Thing(x) = row {
+                    if inner.insert(x.clone()) {
+                        left.push(x);
+                    }
+                }
+            }
+        }
+        for thing in &inner {
+            lists.entry(thing).or_default();
+        }
         let mut out = String::new();
         for (thing, actions) in lists {
             if let Some(rows) = self.rows(thing) {
@@ -159,7 +186,7 @@ fn written(ty: &TypeExpr) -> Option<String> {
 /// How a rule such as `|s| s.price > 3` gets the thing it looks at. A thing that owns its text is
 /// lent out, and any other is handed over whole, so what the rule gives back never looks into it.
 fn lending(rows: &[(String, Row)]) -> &'static str {
-    if rows.iter().any(|(_, r)| *r == Row::Text) { "&" } else { "" }
+    if rows.iter().any(|(_, r)| !matches!(r, Row::Flat { .. })) { "&" } else { "" }
 }
 
 fn write_map(out: &mut String, lend: &str, thing: &str, word: &str, gives: &str, into: &str) {
@@ -191,11 +218,15 @@ fn write_list(out: &mut String, thing: &str, rows: &[(String, Row)]) {
     let lend = lending(rows);
     let flat = || rows.iter().filter_map(|(f, r)| match r {
         Row::Flat { ty, zero } => Some((row_of(f), ty, zero)),
-        Row::Text => None,
+        Row::Text | Row::Thing(_) => None,
     });
-    let each = |flat: &str, text: &str, between: &str| -> String {
+    let each = |flat: &str, text: &str, thing: &str, between: &str| -> String {
         let one = |(f, r): &(String, Row)| {
-            let line = if *r == Row::Text { text } else { flat };
+            let line = match r {
+                Row::Flat { .. } => flat,
+                Row::Text => text,
+                Row::Thing(_) => thing,
+            };
             line.replace("ROW", &row_of(f)).replace("FIELD", f)
         };
         rows.iter().map(one).collect::<Vec<_>>().join(between)
@@ -205,6 +236,7 @@ fn write_list(out: &mut String, thing: &str, rows: &[(String, Row)]) {
         .map(|(f, r)| match r {
             Row::Flat { ty, .. } => format!(", {}: tensor<{ty}>[0]", row_of(f)),
             Row::Text => format!(", {}: StrList", row_of(f)),
+            Row::Thing(x) => format!(", {}: {}", row_of(f), list_of(x)),
         })
         .collect();
     let empty: String = rows
@@ -212,6 +244,7 @@ fn write_list(out: &mut String, thing: &str, rows: &[(String, Row)]) {
         .map(|(f, r)| match r {
             Row::Flat { ty, zero } => format!(", {}: tensor<{ty}>[0]({zero})", row_of(f)),
             Row::Text => format!(", {}: list()", row_of(f)),
+            Row::Thing(x) => format!(", {}: {}__new()", row_of(f), list_of(x)),
         })
         .collect();
     let grow: String = flat()
@@ -221,10 +254,12 @@ fn write_list(out: &mut String, thing: &str, rows: &[(String, Row)]) {
             )
         })
         .collect();
-    let put = each("  v.ROW[v.n] = x.FIELD\n", "  v.ROW.push(x.FIELD)\n", "");
-    let set = each("  v.ROW[at] = x.FIELD\n", "  v.ROW.set(at, x.FIELD)\n", "");
-    let get = each("v.ROW[at]", "v.ROW[at]", ", ");
-    let drop_last = each("", "  sl_drop_last(&mut v.ROW)\n", "");
+    let put = each("  v.ROW[v.n] = x.FIELD\n", "  v.ROW.push(x.FIELD)\n", "  v.ROW.push(x.FIELD)\n", "");
+    let set = each("  v.ROW[at] = x.FIELD\n", "  v.ROW.set(at, x.FIELD)\n", "  v.ROW.set(at, x.FIELD)\n", "");
+    let get = each("v.ROW[at]", "v.ROW[at]", "v.ROW[at]", ", ");
+    // Rows of plain values move up one by one. Rows that own something take theirs out themselves.
+    let close_up = each("  for j in i + 1..v.n { v.ROW[j - 1] = v.ROW[j] }\n", "  v.ROW.take_off(i)\n", "  v.ROW.take_off(i)\n", "");
+    let drop_last = each("", "  sl_drop_last(&mut v.ROW)\n", "  let _ = v.ROW.pop()\n", "");
     let _ = write!(
         out,
         "struct {list} {{ n: usize, cap: usize{types} }}
@@ -261,6 +296,10 @@ fn {list}__pop(v: &mut {list}) -> {thing} {{
   let x = {list}__index(v, v.n - 1)
 {drop_last}  v.n -= 1
   x
+}}
+fn {list}__take_off(v: &mut {list}, i: usize) {{
+  if i >= v.n {{ __phase_std_stop(\"can't remove number {{i as i64}}, the list has {{v.n}}\") }}
+{close_up}  v.n -= 1
 }}
 fn {list}__pick(v: &{list}, order: &[usize]) -> {list} {{
   let mut out = {list}__new()

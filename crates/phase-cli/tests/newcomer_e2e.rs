@@ -61,7 +61,9 @@ fn every_program_in_the_guide_says_what_the_guide_says() {
     let guide = fs::read_to_string(repo().join("docs/START_HERE.md")).expect("guide");
     let start = repo().join("docs/start");
     let dir = tempfile::tempdir().expect("tempdir");
-    fs::copy(start.join("poem.txt"), dir.path().join("poem.txt")).expect("poem");
+    for file in ["poem.txt", "contacts.txt"] {
+        fs::copy(start.join(file), dir.path().join(file)).expect(file);
+    }
 
     let mut current: Option<String> = None;
     let mut ran = 0;
@@ -91,7 +93,7 @@ fn every_program_in_the_guide_says_what_the_guide_says() {
             ran += 1;
         }
     }
-    assert_eq!(ran, 10, "every sample on the page is run");
+    assert_eq!(ran, 11, "every sample on the page is run");
 }
 
 #[test]

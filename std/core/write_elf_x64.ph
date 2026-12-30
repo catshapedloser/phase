@@ -85,6 +85,7 @@ const FIX_FN: i32 = 0i32
 const FIX_RT: i32 = 1i32
 const FIX_BB: i32 = 2i32
 const FIX_RO: i32 = 3i32
+const FIX_BSS: i32 = 4i32  // abs u64 bss offset (patched to page-aligned PT_LOAD[1] R|W .bss)
 
 // Runtime helper indices:
 const RT_WRITE_FD: i32 = 0i32     // rdi=fd, rsi=buf, rdx=len
@@ -102,7 +103,10 @@ const RT_WRITE_FILE_SLICE8: i32 = 11i32 // rdi=path, rsi=plen, rdx=src(8B-stride
 const RT_READ_SLICE8_FD: i32 = 12i32    // rdi=fd, rsi=8-byte-strided dst ptr, rdx=dst len -> rax=bytes read
 const RT_OPENAT_STR: i32 = 13i32        // rdi=ptr, rsi=len, rdx=flags, rcx=mode -> rax=fd (or -errno)
 const RT_PACK_SLICE8_STR: i32 = 14i32   // rdi=8-byte-strided src ptr, rsi=len -> rax=packed ptr, rdx=len
-const RT_COUNT: usize = 15usize
+const RT_FP8_E4M3_DEQUANT: i32 = 15i32  // rdi=src, rsi=slen, rdx=out, rcx=olen, r8=n, r9=scale_bits -> rax=i32
+const RT_FP8_E4M3_QUANT: i32 = 16i32    // rdi=src, rsi=slen, rdx=out, rcx=olen, r8=n, r9=scale_bits -> rax=i32
+const RT_MMAP_READ_SCALAR: i32 = 17i32  // rdi=fd, rsi=off, rdx=n(1|4|8) -> rax=zero-ext LE value or -1
+const RT_COUNT: usize = 18usize
 
 fn elf_err(out_err: &mut [u8], msg: str, code: i64) -> i64 {
   let n: usize = msg.len()
@@ -1435,6 +1439,130 @@ fn emit_rt_helpers(
     em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x5cu8) &&
     em_u8(code, pos, 0x5bu8) && em_u8(code, pos, 0xc3u8)
 
+  // RT_MMAP_READ_SCALAR: rdi=fd, rsi=off, rdx=n(1|4|8) -> rax=zero-ext LE value or -1
+  // Stateless: lseek(SEEK_SET=0) + stack read(n) into zeroed 8B slot.
+  rt_offs[RT_MMAP_READ_SCALAR as usize] = pos[0usize]
+  // push rbx; push r12; sub rsp, 16; test rdi, rdi; js .err
+  ok = ok &&
+    em_u8(code, pos, 0x53u8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x54u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xecu8) && em_u8(code, pos, 16u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xffu8)
+  let ms_js_fd: usize = pos[0usize]
+  ok = ok && em_u8(code, pos, 0x78u8) && em_u8(code, pos, 0x00u8) &&
+    // test rsi, rsi; js .err
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xf6u8)
+  let ms_js_off: usize = pos[0usize]
+  ok = ok && em_u8(code, pos, 0x78u8) && em_u8(code, pos, 0x00u8) &&
+    // mov rbx, rdi; mov r12, rdx; mov qword [rsp], 0
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xfbu8) &&
+    em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xd4u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xc7u8) && em_u8(code, pos, 0x04u8) && em_u8(code, pos, 0x24u8) && em_u32(code, pos, 0u32) &&
+    // sys_lseek(fd=rdi, off=rsi, SEEK_SET=0) -> test rax, rax; js .err
+    em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0xd2u8) &&
+    em_u8(code, pos, 0xb8u8) && em_u32(code, pos, 8u32) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x05u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xc0u8)
+  let ms_js_seek: usize = pos[0usize]
+  ok = ok && em_u8(code, pos, 0x78u8) && em_u8(code, pos, 0x00u8) &&
+    // sys_read(fd=rbx, buf=rsp, count=r12) -> cmp rax, r12; jne .err
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xdfu8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xe6u8) &&
+    em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xe2u8) &&
+    em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0xc0u8) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x05u8) &&
+    em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xe0u8)
+  let ms_jne_rd: usize = pos[0usize]
+  ok = ok && em_u8(code, pos, 0x75u8) && em_u8(code, pos, 0x00u8) &&
+    // mov rax, [rsp]; jmp .epi
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x8bu8) && em_u8(code, pos, 0x04u8) && em_u8(code, pos, 0x24u8)
+  let ms_jmp_epi: usize = pos[0usize]
+  ok = ok && em_u8(code, pos, 0xebu8) && em_u8(code, pos, 0x00u8)
+  let ms_err: usize = pos[0usize]
+  ok = ok && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xc7u8) && em_u8(code, pos, 0xc0u8) && em_u32(code, pos, 0xffffffffu32)
+  let ms_epi: usize = pos[0usize]
+  code[ms_js_fd + 1usize] = ((ms_err - (ms_js_fd + 2usize)) & 255usize) as u8
+  code[ms_js_off + 1usize] = ((ms_err - (ms_js_off + 2usize)) & 255usize) as u8
+  code[ms_js_seek + 1usize] = ((ms_err - (ms_js_seek + 2usize)) & 255usize) as u8
+  code[ms_jne_rd + 1usize] = ((ms_err - (ms_jne_rd + 2usize)) & 255usize) as u8
+  code[ms_jmp_epi + 1usize] = ((ms_epi - (ms_jmp_epi + 2usize)) & 255usize) as u8
+  // add rsp, 16; pop r12; pop rbx; ret
+  ok = ok &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xc4u8) && em_u8(code, pos, 16u8) &&
+    em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x5cu8) &&
+    em_u8(code, pos, 0x5bu8) && em_u8(code, pos, 0xc3u8)
+
+  rt_offs[RT_FP8_E4M3_DEQUANT as usize] = pos[0usize]
+// RT_FP8_E4M3_DEQUANT (281 bytes)
+  ok = ok &&
+    em_u8(code, pos, 0x4du8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0xfdu8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xffu8) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0xf7u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xd2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0xeeu8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc6u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x82u8) && em_u8(code, pos, 0xedu8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x82u8) && em_u8(code, pos, 0xe4u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xbau8) && em_u8(code, pos, 0xffu8) &&
+    em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x7fu8) && em_u8(code, pos, 0x4du8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xcbu8) && em_u8(code, pos, 0x4du8) && em_u8(code, pos, 0x21u8) &&
+    em_u8(code, pos, 0xd3u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xf0u8) && em_u8(code, pos, 0x7fu8) && em_u8(code, pos, 0x49u8) &&
+    em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xb9u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x66u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x6eu8) &&
+    em_u8(code, pos, 0xc9u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x60u8) && em_u8(code, pos, 0x3fu8) && em_u8(code, pos, 0x66u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x6eu8) && em_u8(code, pos, 0xd0u8) && em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0xc9u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0x97u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0xb6u8) && em_u8(code, pos, 0x04u8) && em_u8(code, pos, 0xcfu8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x81u8) &&
+    em_u8(code, pos, 0xe1u8) && em_u8(code, pos, 0x80u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0xe1u8) && em_u8(code, pos, 0x38u8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc2u8) &&
+    em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0xeau8) && em_u8(code, pos, 0x03u8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xe2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x41u8) &&
+    em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xe3u8) && em_u8(code, pos, 0x07u8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xfau8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0x1cu8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xfbu8) && em_u8(code, pos, 0x07u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0x12u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) &&
+    em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xf8u8) && em_u8(code, pos, 0x7fu8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x09u8) && em_u8(code, pos, 0xc8u8) &&
+    em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x37u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x45u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xd2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0x16u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xf2u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x2au8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0xf2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x59u8) && em_u8(code, pos, 0xc2u8) && em_u8(code, pos, 0x66u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x7eu8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x09u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x18u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x81u8) && em_u8(code, pos, 0xc2u8) && em_u8(code, pos, 0xf8u8) && em_u8(code, pos, 0x03u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0xe2u8) && em_u8(code, pos, 0x34u8) && em_u8(code, pos, 0x49u8) &&
+    em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0xe3u8) && em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x09u8) && em_u8(code, pos, 0xd0u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x09u8) && em_u8(code, pos, 0xd8u8) &&
+    em_u8(code, pos, 0x66u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x6eu8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0xf2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x59u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x66u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0xd6u8) &&
+    em_u8(code, pos, 0x04u8) && em_u8(code, pos, 0xcau8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x60u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0xc0u8) &&
+    em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xc7u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xc7u8) && em_u8(code, pos, 0xc0u8) &&
+    em_u8(code, pos, 0xfeu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc3u8)
+
+  rt_offs[RT_FP8_E4M3_QUANT as usize] = pos[0usize]
+  // RT_FP8_E4M3_QUANT (471 bytes)
+  ok = ok &&
+    em_u8(code, pos, 0x4du8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0xbbu8) && em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xffu8) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0xb5u8) && em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xd2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0xacu8) &&
+    em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc6u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x82u8) && em_u8(code, pos, 0xabu8) && em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x82u8) && em_u8(code, pos, 0xa2u8) && em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x4du8) && em_u8(code, pos, 0x85u8) && em_u8(code, pos, 0xc9u8) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x8eu8) && em_u8(code, pos, 0x91u8) && em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xf0u8) && em_u8(code, pos, 0x7fu8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0x7eu8) && em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xf0u8) && em_u8(code, pos, 0x3fu8) && em_u8(code, pos, 0x66u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x6eu8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0x66u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x6eu8) && em_u8(code, pos, 0xd1u8) && em_u8(code, pos, 0xf2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x5eu8) &&
+    em_u8(code, pos, 0xcau8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x80u8) && em_u8(code, pos, 0x40u8) && em_u8(code, pos, 0x66u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x6eu8) && em_u8(code, pos, 0xd8u8) && em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0xc9u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0x49u8) &&
+    em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xf3u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x7eu8) && em_u8(code, pos, 0x04u8) && em_u8(code, pos, 0xcfu8) && em_u8(code, pos, 0xf2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x59u8) && em_u8(code, pos, 0xc1u8) &&
+    em_u8(code, pos, 0x66u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x7eu8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x38u8) &&
+    em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x81u8) && em_u8(code, pos, 0xe1u8) && em_u8(code, pos, 0x80u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xbau8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) &&
+    em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x7fu8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x21u8) && em_u8(code, pos, 0xd0u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xbau8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xf0u8) && em_u8(code, pos, 0x7fu8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xd0u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x87u8) && em_u8(code, pos, 0xe3u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xbau8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x7cu8) &&
+    em_u8(code, pos, 0x40u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xd0u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xdcu8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x85u8) &&
+    em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0xdfu8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc2u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xc1u8) &&
+    em_u8(code, pos, 0xeau8) && em_u8(code, pos, 0x34u8) && em_u8(code, pos, 0x41u8) && em_u8(code, pos, 0x81u8) && em_u8(code, pos, 0xe2u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x07u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x81u8) && em_u8(code, pos, 0xeau8) &&
+    em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x03u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xfau8) && em_u8(code, pos, 0xfau8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x8cu8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xc2u8) && em_u8(code, pos, 0x07u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xbbu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) &&
+    em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x21u8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xd8u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xc1u8) &&
+    em_u8(code, pos, 0xe8u8) && em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0x50u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x01u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x21u8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x39u8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x58u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x87u8) && em_u8(code, pos, 0x0eu8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x82u8) && em_u8(code, pos, 0x1au8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xa8u8) && em_u8(code, pos, 0x01u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x84u8) && em_u8(code, pos, 0x12u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xf8u8) && em_u8(code, pos, 0x08u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x82u8) && em_u8(code, pos, 0x05u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc2u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xfau8) && em_u8(code, pos, 0x0fu8) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x8fu8) && em_u8(code, pos, 0x50u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x8cu8) && em_u8(code, pos, 0x0au8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xf8u8) && em_u8(code, pos, 0x07u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0x40u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x49u8) && em_u8(code, pos, 0xc1u8) &&
+    em_u8(code, pos, 0xe2u8) && em_u8(code, pos, 0x03u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x09u8) && em_u8(code, pos, 0xd0u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x09u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x40u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x66u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x6eu8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0xf2u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x59u8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0xf2u8) && em_u8(code, pos, 0x48u8) &&
+    em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x2du8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xf8u8) && em_u8(code, pos, 0x08u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x82u8) && em_u8(code, pos, 0x05u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0xb8u8) && em_u8(code, pos, 0x08u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x09u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x1bu8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0x7fu8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x83u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0x7eu8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0x03u8) && em_u8(code, pos, 0x00u8) &&
+    em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x00u8) && em_u8(code, pos, 0x4cu8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0xc8u8) && em_u8(code, pos, 0x0fu8) && em_u8(code, pos, 0xb6u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0x89u8) && em_u8(code, pos, 0x04u8) && em_u8(code, pos, 0xcau8) &&
+    em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc1u8) && em_u8(code, pos, 0xe9u8) && em_u8(code, pos, 0xaeu8) && em_u8(code, pos, 0xfeu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0x31u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x48u8) &&
+    em_u8(code, pos, 0xc7u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc3u8) && em_u8(code, pos, 0x48u8) && em_u8(code, pos, 0xc7u8) && em_u8(code, pos, 0xc0u8) && em_u8(code, pos, 0xfeu8) && em_u8(code, pos, 0xffu8) &&
+    em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xffu8) && em_u8(code, pos, 0xc3u8)
+
   ok
 }
 
@@ -2019,6 +2147,7 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
   let mut fix_kind = tensor<i32>[8192usize](0i32)
   let mut fix_tgt = tensor<i32>[8192usize](0i32)
   let mut fix_cnt: [usize; 1] = [0usize]
+  let mut uses_bss: bool = false
   let mut rt_offs = tensor<usize>[RT_COUNT](0usize)
 
   // Emit `_start` at code offset 0 (vaddr 0x400078):
@@ -2608,8 +2737,18 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
           if np > main_end { return elf_err(out_err, "invalid cast operand", ELF_ERR_SYNTAX) }
           let ssi: i32 = find_var_slot(var_id.as_flat(), var_cnt, vid_a[0usize])
           if ssi < 0i32 { return elf_err(out_err, "unknown cast var", ELF_ERR_UNKNOWN_VAR) }
+          let sty: i32 = var_ty[ssi as usize]
           let dty: i32 = var_ty[dsi as usize]
           ok = em_load_rax_slot(code.as_flat_mut(), &mut cpos, var_slot[ssi as usize])
+          if sty == ET_F64 && dty != ET_F64 && dty != ET_BOOL && dty != ET_STR {
+            // movq xmm0, rax; cvttsd2si rax, xmm0
+            ok = ok && em_u8(code.as_flat_mut(), &mut cpos, 0x66u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x0fu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x6eu8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8) &&
+                 em_u8(code.as_flat_mut(), &mut cpos, 0xf2u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x0fu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x2cu8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8)
+          } else if sty != ET_F64 && sty != ET_STR && dty == ET_F64 {
+            // cvtsi2sd xmm0, rax; movq rax, xmm0
+            ok = ok && em_u8(code.as_flat_mut(), &mut cpos, 0xf2u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x0fu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x2au8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8) &&
+                 em_u8(code.as_flat_mut(), &mut cpos, 0x66u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x0fu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x7eu8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8)
+          }
           if dty == ET_I8 {
             ok = ok && em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x0fu8) && em_u8(code.as_flat_mut(), &mut cpos, 0xbeu8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8)
           } else if dty == ET_I16 {
@@ -3177,7 +3316,25 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
                      em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x8bu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x38u8) &&
                      em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x8bu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x70u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x08u8)
             }
+            uses_bss = true
             ok_m = ok_m && em_call_fix(code.as_flat_mut(), &mut cpos, FIX_RT, RT_MMAP_OPEN_RO, fix_off.as_flat_mut(), fix_kind.as_flat_mut(), fix_tgt.as_flat_mut(), &mut fix_cnt)
+            // If rax >= 0: mov r10, imm64_bss; lock inc qword [r10] (preserves rax)
+            ok_m = ok_m &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x85u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x78u8) && em_u8(code.as_flat_mut(), &mut cpos, 14u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x49u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xbau8)
+            if ok_m && fix_cnt[0usize] < EMAX_FIXUPS {
+              let fx_i: usize = fix_cnt[0usize]
+              fix_off[fx_i] = cpos[0usize]
+              fix_kind[fx_i] = FIX_BSS
+              fix_tgt[fx_i] = 0i32
+              fix_cnt[0usize] = fx_i + 1usize
+            } else {
+              ok_m = false
+            }
+            ok_m = ok_m &&
+              em_u64(code.as_flat_mut(), &mut cpos, 0u64) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0xf0u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x49u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xffu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x02u8)
             if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
             if !ok_m { return elf_err(out_err, "code buffer overflow in mmap_open", ELF_ERR_OUT_FULL) }
           } else if ef_eq_str(text_buf.as_flat(), cs, ce, "write_bytes") {
@@ -3240,11 +3397,73 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
                 return elf_err(out_err, "code buffer overflow storing mmap_read_slice", ELF_ERR_OUT_FULL)
               }
             }
+          } else if ef_eq_str(text_buf.as_flat(), cs, ce, "mmap_read_u8") {
+            if acnt != 2usize { return elf_err(out_err, "mmap_read_u8 expects 2 args", ELF_ERR_SYNTAX) }
+            let mut ok_m: bool = em_load_reg_slot(code.as_flat_mut(), &mut cpos, 7u8, arg_slots[0usize]) &&
+              em_load_reg_slot(code.as_flat_mut(), &mut cpos, 6u8, arg_slots[1usize]) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0xbau8) && em_u32(code.as_flat_mut(), &mut cpos, 1u32) &&
+              em_call_fix(code.as_flat_mut(), &mut cpos, FIX_RT, RT_MMAP_READ_SCALAR, fix_off.as_flat_mut(), fix_kind.as_flat_mut(), fix_tgt.as_flat_mut(), &mut fix_cnt)
+            if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
+            if !ok_m { return elf_err(out_err, "code buffer overflow in mmap_read_u8", ELF_ERR_OUT_FULL) }
+          } else if ef_eq_str(text_buf.as_flat(), cs, ce, "mmap_read_u32_le") {
+            if acnt != 2usize { return elf_err(out_err, "mmap_read_u32_le expects 2 args", ELF_ERR_SYNTAX) }
+            let mut ok_m: bool = em_load_reg_slot(code.as_flat_mut(), &mut cpos, 7u8, arg_slots[0usize]) &&
+              em_load_reg_slot(code.as_flat_mut(), &mut cpos, 6u8, arg_slots[1usize]) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0xbau8) && em_u32(code.as_flat_mut(), &mut cpos, 4u32) &&
+              em_call_fix(code.as_flat_mut(), &mut cpos, FIX_RT, RT_MMAP_READ_SCALAR, fix_off.as_flat_mut(), fix_kind.as_flat_mut(), fix_tgt.as_flat_mut(), &mut fix_cnt)
+            if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
+            if !ok_m { return elf_err(out_err, "code buffer overflow in mmap_read_u32_le", ELF_ERR_OUT_FULL) }
+          } else if ef_eq_str(text_buf.as_flat(), cs, ce, "mmap_read_i64_le") {
+            if acnt != 2usize { return elf_err(out_err, "mmap_read_i64_le expects 2 args", ELF_ERR_SYNTAX) }
+            let mut ok_m: bool = em_load_reg_slot(code.as_flat_mut(), &mut cpos, 7u8, arg_slots[0usize]) &&
+              em_load_reg_slot(code.as_flat_mut(), &mut cpos, 6u8, arg_slots[1usize]) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0xbau8) && em_u32(code.as_flat_mut(), &mut cpos, 8u32) &&
+              em_call_fix(code.as_flat_mut(), &mut cpos, FIX_RT, RT_MMAP_READ_SCALAR, fix_off.as_flat_mut(), fix_kind.as_flat_mut(), fix_tgt.as_flat_mut(), &mut fix_cnt)
+            if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
+            if !ok_m { return elf_err(out_err, "code buffer overflow in mmap_read_i64_le", ELF_ERR_OUT_FULL) }
+          } else if ef_eq_str(text_buf.as_flat(), cs, ce, "mmap_live_handles") {
+            if acnt != 0usize { return elf_err(out_err, "mmap_live_handles expects 0 args", ELF_ERR_SYNTAX) }
+            uses_bss = true
+            let mut ok_m: bool = em_u8(code.as_flat_mut(), &mut cpos, 0x49u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xbau8)
+            if ok_m && fix_cnt[0usize] < EMAX_FIXUPS {
+              let fx_i: usize = fix_cnt[0usize]
+              fix_off[fx_i] = cpos[0usize]
+              fix_kind[fx_i] = FIX_BSS
+              fix_tgt[fx_i] = 0i32
+              fix_cnt[0usize] = fx_i + 1usize
+            } else {
+              ok_m = false
+            }
+            ok_m = ok_m &&
+              em_u64(code.as_flat_mut(), &mut cpos, 0u64) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x49u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x8bu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x02u8)
+            if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
+            if !ok_m { return elf_err(out_err, "code buffer overflow in mmap_live_handles", ELF_ERR_OUT_FULL) }
           } else if ef_eq_str(text_buf.as_flat(), cs, ce, "mmap_close") {
             if acnt != 1usize { return elf_err(out_err, "mmap_close expects 1 arg", ELF_ERR_SYNTAX) }
+            uses_bss = true
             let mut ok_m: bool = em_load_reg_slot(code.as_flat_mut(), &mut cpos, 7u8, arg_slots[0usize]) &&
               em_u8(code.as_flat_mut(), &mut cpos, 0xb8u8) && em_u32(code.as_flat_mut(), &mut cpos, 3u32) &&
               em_u8(code.as_flat_mut(), &mut cpos, 0x0fu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x05u8)
+            // If rax == 0: mov r10, imm64_bss; cmp qword [r10], 0; jle +4; lock dec qword [r10] (preserves rax)
+            ok_m = ok_m &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x85u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x75u8) && em_u8(code.as_flat_mut(), &mut cpos, 20u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x49u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xbau8)
+            if ok_m && fix_cnt[0usize] < EMAX_FIXUPS {
+              let fx_i: usize = fix_cnt[0usize]
+              fix_off[fx_i] = cpos[0usize]
+              fix_kind[fx_i] = FIX_BSS
+              fix_tgt[fx_i] = 0i32
+              fix_cnt[0usize] = fx_i + 1usize
+            } else {
+              ok_m = false
+            }
+            ok_m = ok_m &&
+              em_u64(code.as_flat_mut(), &mut cpos, 0u64) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x49u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x83u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x3au8) && em_u8(code.as_flat_mut(), &mut cpos, 0x00u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x7eu8) && em_u8(code.as_flat_mut(), &mut cpos, 4u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0xf0u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x49u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xffu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x0au8)
             if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
             if !ok_m { return elf_err(out_err, "code buffer overflow in mmap_close", ELF_ERR_OUT_FULL) }
           } else if ef_eq_str(text_buf.as_flat(), cs, ce, "stdout_write_byte") {
@@ -3444,6 +3663,34 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
               em_u8(code.as_flat_mut(), &mut cpos, 0x66u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x0fu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x7eu8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc0u8)
             if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
             if !ok_m { return elf_err(out_err, "code buffer overflow in sqrt", ELF_ERR_OUT_FULL) }
+          } else if ef_eq_str(text_buf.as_flat(), cs, ce, "fabs") {
+            if acnt != 1usize { return elf_err(out_err, "call arity mismatch", ELF_ERR_SYNTAX) }
+            // Clear IEEE-754 sign bit (bit 63): movabs rcx, 0x7fffffffffffffff; and rax, rcx
+            let mut ok_m: bool = em_load_rax_slot(code.as_flat_mut(), &mut cpos, arg_slots[0usize]) &&
+              em_movabs_reg_imm(code.as_flat_mut(), &mut cpos, 1u8, 0x7fffffffffffffffu64) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x21u8) && em_u8(code.as_flat_mut(), &mut cpos, 0xc8u8)
+            if dsi >= 0i32 { ok_m = ok_m && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
+            if !ok_m { return elf_err(out_err, "code buffer overflow in fabs", ELF_ERR_OUT_FULL) }
+          } else if ef_eq_str(text_buf.as_flat(), cs, ce, "tensor_fp8_e4m3_quant_f32") ||
+                    ef_eq_str(text_buf.as_flat(), cs, ce, "tensor_fp8_e4m3_dequant_f32") {
+            if acnt != 4usize { return elf_err(out_err, "call arity mismatch", ELF_ERR_SYNTAX) }
+            if arg_agg_k[0usize] != AGG_SLICE || arg_agg_k[1usize] != AGG_SLICE {
+              return elf_err(out_err, "fp8 helper requires slice args in elf-x64 writer", ELF_ERR_UNSUPPORTED_TYPE)
+            }
+            let rt_id: i32 = if ef_eq_str(text_buf.as_flat(), cs, ce, "tensor_fp8_e4m3_quant_f32") { RT_FP8_E4M3_QUANT } else { RT_FP8_E4M3_DEQUANT }
+            // rdi=[src], rsi=[src+8], rdx=[out], rcx=[out+8], r8=n, r9=scale_bits
+            let mut ok_fp8: bool =
+              em_load_rax_slot(code.as_flat_mut(), &mut cpos, arg_slots[0usize]) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x8bu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x38u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x8bu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x70u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x08u8) &&
+              em_load_rax_slot(code.as_flat_mut(), &mut cpos, arg_slots[1usize]) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x8bu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x10u8) &&
+              em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x8bu8) && em_u8(code.as_flat_mut(), &mut cpos, 0x48u8) && em_u8(code.as_flat_mut(), &mut cpos, 0x08u8) &&
+              em_load_reg_slot(code.as_flat_mut(), &mut cpos, 8u8, arg_slots[2usize]) &&
+              em_load_reg_slot(code.as_flat_mut(), &mut cpos, 9u8, arg_slots[3usize]) &&
+              em_call_fix(code.as_flat_mut(), &mut cpos, FIX_RT, rt_id, fix_off.as_flat_mut(), fix_kind.as_flat_mut(), fix_tgt.as_flat_mut(), &mut fix_cnt)
+            if dsi >= 0i32 { ok_fp8 = ok_fp8 && em_store_slot_rax(code.as_flat_mut(), &mut cpos, var_slot[dsi as usize]) }
+            if !ok_fp8 { return elf_err(out_err, "code buffer overflow in fp8 helper", ELF_ERR_OUT_FULL) }
           } else if ef_eq_str(text_buf.as_flat(), cs, ce, "tensor_metal_available") ||
                     ef_eq_str(text_buf.as_flat(), cs, ce, "tensor_sme2_available") {
             // Standalone Linux x86-64 ELF64 has neither Apple Metal nor Apple SME2.
@@ -3744,9 +3991,13 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
     if !em_u8(code.as_flat_mut(), &mut cpos, 0x90u8) { return elf_err(out_err, "code buffer overflow aligning rodata", ELF_ERR_OUT_FULL) }
   }
   let code_len: usize = cpos[0usize]
-  let ro_vaddr_base: u64 = ELF_BASE_VADDR + ((ELF_ENTRY_OFF + code_len) as u64)
+  let ro_len: usize = rpos[0usize]
+  let entry_off: usize = if uses_bss { ELF_ENTRY_OFF + 56usize } else { ELF_ENTRY_OFF }
+  let total_len: usize = entry_off + code_len + ro_len
+  let ro_vaddr_base: u64 = ELF_BASE_VADDR + ((entry_off + code_len) as u64)
+  let bss_vaddr_base: u64 = (ELF_BASE_VADDR + (total_len as u64) + 0xfffu64) & (0xfffffffffffff000u64)
 
-  // Resolve all cross-function, runtime helper, and rodata fixups.
+  // Resolve all cross-function, runtime helper, rodata, and bss fixups.
   let mut fx: usize = 0usize
   while fx < fix_cnt[0usize] {
     let fk: i32 = fix_kind[fx]
@@ -3762,19 +4013,20 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
     } else if fk == FIX_RO {
       let abs_addr: u64 = ro_vaddr_base + (fix_tgt[fx] as u64)
       let _p: bool = em_u64_at(code.as_flat_mut(), at, abs_addr)
+    } else if fk == FIX_BSS {
+      let abs_addr: u64 = bss_vaddr_base + (fix_tgt[fx] as u64)
+      let _p: bool = em_u64_at(code.as_flat_mut(), at, abs_addr)
     }
     fx += 1usize
   }
 
-  let ro_len: usize = rpos[0usize]
-  let total_len: usize = ELF_ENTRY_OFF + code_len + ro_len
   if total_len > out_elf.len {
     return elf_err(out_err, "output ELF buffer too small", ELF_ERR_OUT_FULL)
   }
 
-  // Zero ELF64 header + single PT_LOAD program header (120 bytes).
+  // Zero ELF64 header + program header(s) (120B for 1 PT_LOAD, 176B for 2 PT_LOAD when uses_bss).
   let mut z: usize = 0usize
-  while z < ELF_ENTRY_OFF {
+  while z < entry_off {
     out_elf[z] = 0u8
     z += 1usize
   }
@@ -3788,17 +4040,18 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
   out_elf[5usize] = 1u8    // ELFDATA2LSB
   out_elf[6usize] = 1u8    // EV_CURRENT
   out_elf[7usize] = 0u8    // ELFOSABI_NONE (SysV)
+  let phnum: u16 = if uses_bss { 2u16 } else { 1u16 }
   let _e1: bool = em_u16_at(out_elf, 16usize, 2u16)    // e_type = ET_EXEC
   let _e2: bool = em_u16_at(out_elf, 18usize, 62u16)   // e_machine = EM_X86_64
   let _e3: bool = em_u32_at(out_elf, 20usize, 1u32)    // e_version = EV_CURRENT
-  let _e4: bool = em_u64_at(out_elf, 24usize, ELF_BASE_VADDR + (ELF_ENTRY_OFF as u64)) // e_entry
+  let _e4: bool = em_u64_at(out_elf, 24usize, ELF_BASE_VADDR + (entry_off as u64)) // e_entry
   let _e5: bool = em_u64_at(out_elf, 32usize, 64u64)   // e_phoff
   let _e6: bool = em_u16_at(out_elf, 52usize, 64u16)   // e_ehsize
   let _e7: bool = em_u16_at(out_elf, 54usize, 56u16)   // e_phentsize
-  let _e8: bool = em_u16_at(out_elf, 56usize, 1u16)    // e_phnum
+  let _e8: bool = em_u16_at(out_elf, 56usize, phnum)   // e_phnum (1 or 2)
   let _e9: bool = em_u16_at(out_elf, 58usize, 64u16)   // e_shentsize
 
-  // Elf64_Phdr (PT_LOAD, PF_R | PF_X, vaddr 0x400000, align 0x1000)
+  // Elf64_Phdr[0] (PT_LOAD, PF_R | PF_X, vaddr 0x400000, align 0x1000)
   let _p1: bool = em_u32_at(out_elf, 64usize, 1u32)    // p_type = PT_LOAD
   let _p2: bool = em_u32_at(out_elf, 68usize, 5u32)    // p_flags = PF_R | PF_X
   let _p3: bool = em_u64_at(out_elf, 72usize, 0u64)    // p_offset = 0
@@ -3808,15 +4061,27 @@ pub fn compile_mir_to_elf_x64(mir_src: &[u8], out_elf: &mut [u8], out_err: &mut 
   let _p7: bool = em_u64_at(out_elf, 104usize, total_len as u64) // p_memsz
   let _p8: bool = em_u64_at(out_elf, 112usize, 0x1000u64) // p_align
 
+  // Optional Elf64_Phdr[1] (PT_LOAD, PF_R | PF_W, zero-filled .bss page, p_filesz = 0, W^X preserved)
+  if uses_bss {
+    let _b1: bool = em_u32_at(out_elf, 120usize, 1u32)   // p_type = PT_LOAD
+    let _b2: bool = em_u32_at(out_elf, 124usize, 6u32)   // p_flags = PF_R | PF_W
+    let _b3: bool = em_u64_at(out_elf, 128usize, 0u64)   // p_offset = 0 (aligned mod 0x1000)
+    let _b4: bool = em_u64_at(out_elf, 136usize, bss_vaddr_base) // p_vaddr
+    let _b5: bool = em_u64_at(out_elf, 144usize, bss_vaddr_base) // p_paddr
+    let _b6: bool = em_u64_at(out_elf, 152usize, 0u64)   // p_filesz = 0 (zero-filled anon page)
+    let _b7: bool = em_u64_at(out_elf, 160usize, 0x1000u64) // p_memsz = 4096
+    let _b8: bool = em_u64_at(out_elf, 168usize, 0x1000u64) // p_align = 0x1000
+  }
+
   // Copy code + rodata into output buffer.
   let mut ci: usize = 0usize
   while ci < code_len {
-    out_elf[ELF_ENTRY_OFF + ci] = code[ci]
+    out_elf[entry_off + ci] = code[ci]
     ci += 1usize
   }
   let mut ri: usize = 0usize
   while ri < ro_len {
-    out_elf[ELF_ENTRY_OFF + code_len + ri] = ro[ri]
+    out_elf[entry_off + code_len + ri] = ro[ri]
     ri += 1usize
   }
 

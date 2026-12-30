@@ -189,14 +189,59 @@ fn locate_or_build_phase_chip(src_path: Option<&Path>) -> Result<(PathBuf, Optio
     Ok((bin, Some(tmp)))
 }
 
-fn emit_metal_via_phase_chip(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuBackend {
+    Metal,
+    CudaPtx,
+}
+
+impl GpuBackend {
+    fn chip_flag(self) -> &'static str {
+        match self {
+            GpuBackend::Metal => "--metal",
+            GpuBackend::CudaPtx => "--ptx",
+        }
+    }
+    fn runtime_fn(self) -> &'static str {
+        match self {
+            GpuBackend::Metal => "phase_gfx_metal_run_kernel_1d_f32",
+            GpuBackend::CudaPtx => "phase_gpu_cuda_run_kernel_1d_f32",
+        }
+    }
+    fn run_err_msg(self) -> &'static [u8] {
+        match self {
+            GpuBackend::Metal => b"#gpu Metal dispatch failed (zero CPU fallback)\0",
+            GpuBackend::CudaPtx => b"#gpu CUDA dispatch failed (zero CPU fallback)\0",
+        }
+    }
+}
+
+fn select_gpu_backend(target: Target) -> Option<GpuBackend> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && matches!(target, Target::NativeArm64)
+    {
+        Some(GpuBackend::Metal)
+    } else if (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && matches!(target, Target::LinuxX86_64))
+        || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && matches!(target, Target::LinuxArm64))
+    {
+        Some(GpuBackend::CudaPtx)
+    } else {
+        None
+    }
+}
+
+fn emit_shader_via_phase_chip(
     chip_bin: &Path,
+    backend: GpuBackend,
     mir_text: &str,
     fn_name: &str,
     expected_num_bufs: usize,
 ) -> Result<String, String> {
+    let flag = backend.chip_flag();
     let mut child = Command::new(chip_bin)
-        .args(["--metal", "--fn", fn_name])
+        .args([flag, "--fn", fn_name])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -212,20 +257,32 @@ fn emit_metal_via_phase_chip(
         .map_err(|e| format!("failed waiting on phase_chip: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "phase_chip --metal --fn {fn_name} failed: {}",
+            "phase_chip {flag} --fn {fn_name} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let msl = String::from_utf8(out.stdout)
-        .map_err(|e| format!("phase_chip emitted non-UTF-8 MSL: {e}"))?;
-    let expected_kern = format!("kernel void {fn_name}(");
-    let expected_len_buf = format!("[[buffer({expected_num_bufs})]]");
-    if !msl.contains(&expected_kern) || !msl.contains(&expected_len_buf) {
-        return Err(format!(
-            "phase_chip MSL for `{fn_name}` does not match expected 1D f32 kernel ABI ({expected_len_buf})"
-        ));
+    let src = String::from_utf8(out.stdout)
+        .map_err(|e| format!("phase_chip emitted non-UTF-8 shader ({flag}): {e}"))?;
+    match backend {
+        GpuBackend::Metal => {
+            let expected_kern = format!("kernel void {fn_name}(");
+            let expected_len_buf = format!("[[buffer({expected_num_bufs})]]");
+            if !src.contains(&expected_kern) || !src.contains(&expected_len_buf) {
+                return Err(format!(
+                    "phase_chip MSL for `{fn_name}` does not match expected 1D f32 kernel ABI ({expected_len_buf})"
+                ));
+            }
+        }
+        GpuBackend::CudaPtx => {
+            let expected_entry = format!(".visible .entry {fn_name}(");
+            if !src.contains(".version ") || !src.contains(&expected_entry) {
+                return Err(format!(
+                    "phase_chip PTX for `{fn_name}` does not match expected 1D f32 kernel ABI ({expected_entry})"
+                ));
+            }
+        }
     }
-    Ok(msl)
+    Ok(src)
 }
 
 fn escape_llvm_bytes(bytes: &[u8]) -> String {
@@ -307,6 +364,7 @@ fn parse_slice_param_mode(header: &str, num_bufs: usize) -> Result<Vec<(String, 
 }
 
 fn build_gpu_stub_fn(
+    backend: GpuBackend,
     spec: &GpuKernelSpec,
     header: &str,
     msl_sym: &str,
@@ -372,7 +430,7 @@ fn build_gpu_stub_fn(
 
     let _ = writeln!(
         out,
-        "  %gpu_rc = call i32 @phase_gfx_metal_run_kernel_1d_f32(ptr {msl_sym}, i64 {msl_len}, ptr {name_sym}, i64 {name_len}, ptr %buf_ptrs, ptr %buf_mut, i64 {n}, i64 {len0})"
+        "  %gpu_rc = call i32 @{}(ptr {msl_sym}, i64 {msl_len}, ptr {name_sym}, i64 {name_len}, ptr %buf_ptrs, ptr %buf_mut, i64 {n}, i64 {len0})", backend.runtime_fn()
     );
     let _ = writeln!(out, "  %gpu_ok = icmp eq i32 %gpu_rc, 0");
     let _ = writeln!(out, "  br i1 %gpu_ok, label %gpu_done, label %gpu_fail");
@@ -391,7 +449,7 @@ fn build_gpu_stub_fn(
 fn fail_closed_non_metal_target(specs: &[GpuKernelSpec]) -> Result<(), String> {
     if let Some(first) = specs.first() {
         return Err(format!(
-            "phase gpu error: #gpu kernel `{}` requires Apple Metal on macOS ARM64; no GPU compute backend on this target (zero silent CPU fallback)",
+            "phase gpu error: #gpu kernel `{}` requires Apple Metal (macOS ARM64) or CUDA PTX (Linux x86-64); no GPU compute backend on this target (zero silent CPU fallback)",
             first.name
         ));
     }
@@ -409,11 +467,13 @@ pub fn rewrite_gpu_kernels_for_metal(
     if specs.is_empty() {
         return Ok(ll_ir);
     }
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        || !matches!(target, Target::NativeArm64)
-    {
-        fail_closed_non_metal_target(&specs)?;
-    }
+    let backend = match select_gpu_backend(target) {
+        Some(b) => b,
+        None => {
+            fail_closed_non_metal_target(&specs)?;
+            unreachable!();
+        }
+    };
 
     let mir = phase_mir::lower_hir_to_mir(prog, hir)
         .map_err(|errs| format!("failed lowering #gpu module to MIR: {:?}", errs[0]))?;
@@ -423,7 +483,7 @@ pub fn rewrite_gpu_kernels_for_metal(
     let mut globals = String::new();
     let mut rewrote_any = false;
     for spec in &specs {
-        let msl = emit_metal_via_phase_chip(&chip_bin, &mir_text, &spec.name, spec.is_mut.len())?;
+        let msl = emit_shader_via_phase_chip(&chip_bin, backend, &mir_text, &spec.name, spec.is_mut.len())?;
         let Some((start, end, header)) = find_fn_range(&ll_ir, &spec.name) else {
             return Err(format!("could not locate emitted LLVM IR for #gpu fn `{}`", spec.name));
         };
@@ -445,6 +505,7 @@ pub fn rewrite_gpu_kernels_for_metal(
             escape_llvm_bytes(&name_c)
         );
         let stub = build_gpu_stub_fn(
+            backend,
             spec,
             &header,
             &msl_sym,
@@ -458,7 +519,7 @@ pub fn rewrite_gpu_kernels_for_metal(
 
     if rewrote_any {
         let len_msg = b"#gpu slice length mismatch\0";
-        let run_msg = b"#gpu Metal dispatch failed (zero CPU fallback)\0";
+        let run_msg = backend.run_err_msg();
         let _ = writeln!(
             globals,
             "@__phase_gpu_err_len = private unnamed_addr constant [{} x i8] c\"{}\", align 1",
@@ -471,10 +532,12 @@ pub fn rewrite_gpu_kernels_for_metal(
             run_msg.len(),
             escape_llvm_bytes(run_msg)
         );
-        if !ll_ir.contains("declare i32 @phase_gfx_metal_run_kernel_1d_f32(") {
+        let rt_fn = backend.runtime_fn();
+        let decl_needle = format!("declare i32 @{rt_fn}(");
+        if !ll_ir.contains(&decl_needle) {
             let _ = writeln!(
                 globals,
-                "declare i32 @phase_gfx_metal_run_kernel_1d_f32(ptr, i64, ptr, i64, ptr, ptr, i64, i64)"
+                "declare i32 @{rt_fn}(ptr, i64, ptr, i64, ptr, ptr, i64, i64)"
             );
         }
         if !ll_ir.contains("declare void @phase_trap(") {
@@ -505,5 +568,25 @@ mod tests {
             err.contains("zero silent CPU fallback"),
             "missing fail-closed note: {err}"
         );
+    }
+
+    #[test]
+    fn cuda_ptx_backend_stub_uses_phase_gpu_cuda_runtime() {
+        let spec = GpuKernelSpec {
+            name: "warm".to_string(),
+            is_mut: vec![false, true],
+        };
+        let stub = build_gpu_stub_fn(
+            GpuBackend::CudaPtx,
+            &spec,
+            "define void @warm({ ptr, i64 } %a, { ptr, i64 } %b) {",
+            "@__phase_gpu_msl_warm",
+            42,
+            "@__phase_gpu_name_warm",
+            4,
+        )
+        .unwrap();
+        assert!(stub.contains("call i32 @phase_gpu_cuda_run_kernel_1d_f32("), "stub: {stub}");
+        assert!(!stub.contains("phase_gfx_metal_run_kernel_1d_f32"), "stub: {stub}");
     }
 }

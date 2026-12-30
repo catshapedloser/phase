@@ -7,11 +7,12 @@
 
 use std::core::steps::{
   ST_OK, steps_err_msg, parse_steps,
-  SK_FN_ATTR, SK_FN_SIG, SK_CLOSE_BRACE, SK_BLOCK_HDR,
+  SK_FN_ATTR, SK_FN_SIG, SK_FN_OPEN, SK_CLOSE_BRACE, SK_BLOCK_HDR,
   SK_CONST_UNIT, SK_CONST_BOOL, SK_CONST_INT, SK_CONST_UINT, SK_CONST_FLOAT,
   SK_COPY, SK_PHI, SK_SELECT,
   SK_BINOP, SK_UNOP, SK_CAST, SK_FIELD_GET, SK_INDEX_GET, SK_INDEX_SET,
-  SK_GOTO, SK_BRANCH, SK_RETURN
+  SK_SLOT_ALLOC, SK_LOAD, SK_STORE,
+  SK_PAR_FOR, SK_GOTO, SK_BRANCH, SK_RETURN
 };
 
 const PX_MAX_TEXT: usize = 524288usize
@@ -384,6 +385,61 @@ pub fn emit_ptx_from_mir(
       return px_set_err(err_buf, "write_ptx: no matching #gpu kernel found")
     }
 
+    // Check if the #gpu kernel uses `par_for %lo..%hi callee(...)`; if so, lower the callee body
+    // with param 0 (%0: u64) bound to _gid and params 1..N as the slice buffers.
+    let mut is_par_for_kernel: bool = false
+    let mut pfi: usize = fn_idx + 1usize
+    while pfi < fn_end {
+      if step_kind[pfi] == SK_PAR_FOR {
+        let rls: usize = step_a[pfi] as usize
+        let rlb: usize = rls + (step_b[pfi] as usize)
+        let mut p: usize = px_skip_ws(text_buf, rls, rlb)
+        // skip "par_for"
+        while p < rlb && !px_is_ws(text_buf[p]) { p += 1usize }
+        p = px_skip_ws(text_buf, p, rlb)
+        // skip "%lo..%hi"
+        while p < rlb && !px_is_ws(text_buf[p]) { p += 1usize }
+        p = px_skip_ws(text_buf, p, rlb)
+        let cs: usize = p
+        while p < rlb && text_buf[p] != 40u8 && !px_is_ws(text_buf[p]) { p += 1usize }
+        let ce: usize = p
+        if ce > cs {
+          // Find callee SK_FN_SIG
+          let mut ci: usize = 0usize
+          while ci < n_steps {
+            if step_kind[ci] == SK_FN_SIG {
+              let cls: usize = step_a[ci] as usize
+              let clb: usize = cls + (step_b[ci] as usize)
+              let cfs: usize = px_skip_ws(text_buf, cls, clb)
+              let mut cp2: usize = px_skip_ws(text_buf, cfs + 2usize, clb)
+              let cns: usize = cp2
+              while cp2 < clb && text_buf[cp2] != 40u8 && !px_is_ws(text_buf[cp2]) { cp2 += 1usize }
+              let cne: usize = cp2
+              if (cne - cns) == (ce - cs) {
+                let mut eqc: bool = true
+                let mut ck: usize = 0usize
+                while ck < (ce - cs) {
+                  if text_buf[cns + ck] != text_buf[cs + ck] { eqc = false; break }
+                  ck += 1usize
+                }
+                if eqc {
+                  fn_idx = ci
+                  let mut cei: usize = ci + 1usize
+                  while cei < n_steps && step_kind[cei] != SK_CLOSE_BRACE { cei += 1usize }
+                  fn_end = cei
+                  is_par_for_kernel = true
+                  break
+                }
+              }
+            }
+            ci += 1usize
+          }
+        }
+        break
+      }
+      pfi += 1usize
+    }
+
     // Parse parameter list from SK_FN_SIG line
     let sig_s: usize = step_a[fn_idx] as usize
     let sig_e: usize = sig_s + (step_b[fn_idx] as usize)
@@ -396,6 +452,8 @@ pub fn emit_ptx_from_mir(
     let mut param_vids: [i32; 16] = [0i32; 16]
     let mut n_params: usize = 0usize
     let mut max_vid: i32 = 0i32
+    let mut gid_vid: i32 = -1i32
+    let mut raw_param_idx: usize = 0usize
 
     let mut pp: usize = lp + 1usize
     while pp < rp {
@@ -410,6 +468,14 @@ pub fn emit_ptx_from_mir(
       let mut cp: usize = vp
       while cp < seg_e && text_buf[cp] != 58u8 { cp += 1usize }
       let pty: i32 = px_parse_type(text_buf, cp + 1usize, seg_e)
+      if is_par_for_kernel && raw_param_idx == 0usize && (pty == PT_U64 || pty == PT_I64) && vid >= 0i32 && (vid as usize) < PX_MAX_VARS {
+        gid_vid = vid
+        var_ty[vid as usize] = pty
+        if vid >= max_vid { max_vid = vid + 1i32 }
+        raw_param_idx += 1usize
+        pp = seg_e + 1usize
+        continue
+      }
       if vid < 0i32 || (vid as usize) >= PX_MAX_VARS || (pty != PT_SLICE_IMM && pty != PT_SLICE_MUT) {
         return px_set_err(err_buf, "write_ptx: #gpu kernel params must be &[f32] or &mut [f32]")
       }
@@ -420,6 +486,7 @@ pub fn emit_ptx_from_mir(
       var_ty[vid as usize] = pty
       if vid >= max_vid { max_vid = vid + 1i32 }
       n_params += 1usize
+      raw_param_idx += 1usize
       pp = seg_e + 1usize
     }
     if n_params == 0usize {
@@ -427,12 +494,16 @@ pub fn emit_ptx_from_mir(
     }
 
     // First pass over steps: record variable types and detect 1D grid loop (bb1 phi -> bb2 body -> bb3 latch -> bb4 exit)
-    let mut gid_vid: i32 = -1i32
     let mut hdr_bb: i32 = -1i32
     let mut body_bb: i32 = -1i32
     let mut latch_bb: i32 = -1i32
     let mut exit_bb: i32 = -1i32
     let mut cur_bb: i32 = -1i32
+    let mut phi_pred: [i32; 64] = [-1i32; 64]
+    let mut phi_dest: [i32; 64] = [-1i32; 64]
+    let mut phi_val: [i32; 64] = [-1i32; 64]
+    let mut phi_ty: [i32; 64] = [0i32; 64]
+    let mut n_phi_copies: usize = 0usize
 
     let mut ti: usize = fn_idx + 1usize
     while ti < fn_end {
@@ -450,14 +521,48 @@ pub fn emit_ptx_from_mir(
           while cp < lb && text_buf[cp] != 58u8 { cp += 1usize }
           let mut ep: usize = cp
           while ep < lb && text_buf[ep] != 61u8 { ep += 1usize }
-          let dty: i32 = px_parse_type(text_buf, cp + 1usize, ep)
+          let mut dty: i32 = px_parse_type(text_buf, cp + 1usize, ep)
+          if sk == SK_SLOT_ALLOC {
+            let srhs: usize = px_find_after_eq(text_buf, ls, lb)
+            if srhs + 10usize < lb {
+              dty = px_parse_type(text_buf, srhs + 10usize, lb)
+            }
+          }
           if dty != PT_ERR {
             var_ty[dv as usize] = dty
             if dv >= max_vid { max_vid = dv + 1i32 }
           }
-          if sk == SK_PHI && gid_vid < 0i32 && cur_bb >= 0i32 {
-            gid_vid = dv
-            hdr_bb = cur_bb
+          if sk == SK_PHI && cur_bb >= 0i32 {
+            if gid_vid < 0i32 {
+              gid_vid = dv
+              hdr_bb = cur_bb
+            } else {
+              // Non-header SSA phi: record incoming [bbP: %V] edge copies for phi destruction
+              let mut p: usize = px_find_after_eq(text_buf, ls, lb)
+              while p < lb && text_buf[p] != 91u8 { p += 1usize }
+              if p < lb && text_buf[p] == 91u8 { p += 1usize }
+              while p < lb && text_buf[p] != 93u8 {
+                p = px_skip_ws(text_buf, p, lb)
+                if p + 2usize < lb && text_buf[p] == 98u8 && text_buf[p + 1usize] == 98u8 {
+                  let pbb: i32 = px_parse_uint(text_buf, p + 2usize, lb)
+                  while p < lb && text_buf[p] != 58u8 && text_buf[p] != 93u8 { p += 1usize }
+                  if p < lb && text_buf[p] == 58u8 { p += 1usize }
+                  p = px_skip_ws(text_buf, p, lb)
+                  if p + 1usize < lb && text_buf[p] == 37u8 {
+                    let pv: i32 = px_parse_uint(text_buf, p + 1usize, lb)
+                    if pbb >= 0i32 && pv >= 0i32 && n_phi_copies < 64usize {
+                      phi_pred[n_phi_copies] = pbb
+                      phi_dest[n_phi_copies] = dv
+                      phi_val[n_phi_copies] = pv
+                      phi_ty[n_phi_copies] = dty
+                      n_phi_copies += 1usize
+                    }
+                  }
+                }
+                while p < lb && text_buf[p] != 44u8 && text_buf[p] != 93u8 { p += 1usize }
+                if p < lb && text_buf[p] == 44u8 { p += 1usize }
+              }
+            }
           }
         } else if sk == SK_BRANCH && cur_bb == hdr_bb && hdr_bb >= 0i32 {
           // branch %cond, bbT, bbF
@@ -556,12 +661,31 @@ pub fn emit_ptx_from_mir(
         ei += 1usize
         continue
       }
-      if skip_bb {
+      if skip_bb || cur_bb < 0i32 || sk == SK_CONST_UNIT || sk == SK_CLOSE_BRACE {
         ei += 1usize
         continue
       }
 
-      if sk == SK_GOTO {
+      if sk == SK_PHI {
+        // Lowered via edge copies at predecessor block terminators
+        ei += 1usize
+        continue
+      } else if sk == SK_GOTO {
+        let mut pk: usize = 0usize
+        while pk < n_phi_copies {
+          if phi_pred[pk] == cur_bb {
+            let pty: i32 = phi_ty[pk]
+            let _ = px_put_str(out_buf, &mut pos, "  mov.")
+            let _ = px_put_str(out_buf, &mut pos, px_ptx_type_suffix(pty))
+            let _ = px_put_byte(out_buf, &mut pos, 32u8)
+            let _ = px_put_reg(out_buf, &mut pos, phi_dest[pk], pty)
+            let _ = px_put_str(out_buf, &mut pos, ", ")
+            let _ = px_put_reg(out_buf, &mut pos, phi_val[pk], pty)
+            let _ = px_put_str(out_buf, &mut pos, ";
+")
+          }
+          pk += 1usize
+        }
         let mut p: usize = px_skip_ws(text_buf, ls + 4usize, lb)
         let tgt: i32 = px_parse_uint(text_buf, p + 2usize, lb)
         if tgt == hdr_bb && body_bb >= 0i32 {
@@ -621,11 +745,35 @@ pub fn emit_ptx_from_mir(
         let _ = px_put_str(out_buf, &mut pos, ", %t_off;\n  st.global.f32 [%t_addr], %f")
         let _ = px_put_u64(out_buf, &mut pos, vl as u64)
         let _ = px_put_str(out_buf, &mut pos, ";\n")
+      } else if sk == SK_STORE {
+        // store %slot, %val -> register-promoted mov
+        let mut p: usize = px_skip_ws(text_buf, ls + 5usize, lb)
+        let dst_v: i32 = px_parse_uint(text_buf, p + 1usize, lb)
+        while p < lb && text_buf[p] != 44u8 { p += 1usize }
+        p = px_skip_ws(text_buf, p + 1usize, lb)
+        let src_v: i32 = px_parse_uint(text_buf, p + 1usize, lb)
+        if dst_v < 0i32 || (dst_v as usize) >= PX_MAX_VARS || src_v < 0i32 {
+          return px_set_err(err_buf, "write_ptx: invalid store operands in #gpu kernel")
+        }
+        let sty: i32 = var_ty[dst_v as usize]
+        if sty == PT_ERR {
+          return px_set_err(err_buf, "write_ptx: untyped slot store in #gpu kernel")
+        }
+        let _ = px_put_str(out_buf, &mut pos, "  mov.")
+        let _ = px_put_str(out_buf, &mut pos, px_ptx_type_suffix(sty))
+        let _ = px_put_byte(out_buf, &mut pos, 32u8)
+        let _ = px_put_reg(out_buf, &mut pos, dst_v, sty)
+        let _ = px_put_str(out_buf, &mut pos, ", ")
+        let _ = px_put_reg(out_buf, &mut pos, src_v, sty)
+        let _ = px_put_str(out_buf, &mut pos, ";\n")
       } else {
         let dv: i32 = step_dest[ei]
         if dv < 0i32 || (dv as usize) >= PX_MAX_VARS {
-          ei += 1usize
-          continue
+          if sk == SK_FN_SIG || sk == SK_FN_ATTR || sk == SK_FN_OPEN || sk == SK_CLOSE_BRACE {
+            ei += 1usize
+            continue
+          }
+          return px_set_err(err_buf, "write_ptx: unsupported MIR instruction in #gpu kernel")
         }
         let dty: i32 = var_ty[dv as usize]
         let rhs: usize = px_find_after_eq(text_buf, ls, lb)
@@ -664,7 +812,11 @@ pub fn emit_ptx_from_mir(
           let _ = px_put_u64(out_buf, &mut pos, dv as u64)
           if is_t { let _ = px_put_str(out_buf, &mut pos, ", 1, 0;\n") }
           else { let _ = px_put_str(out_buf, &mut pos, ", 0, 0;\n") }
-        } else if sk == SK_COPY {
+        } else if sk == SK_SLOT_ALLOC {
+          // Promoted to scalar PTX register in Pass 1; zero .local memory traffic.
+          ei += 1usize
+          continue
+        } else if sk == SK_COPY || sk == SK_LOAD {
           let mut p: usize = px_skip_ws(text_buf, rhs + 4usize, lb)
           let sv: i32 = px_parse_uint(text_buf, p + 1usize, lb)
           let _ = px_put_str(out_buf, &mut pos, "  mov.")

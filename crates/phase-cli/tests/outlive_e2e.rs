@@ -1,6 +1,6 @@
 //! No program may use text, bytes or a reference after the memory behind it was freed.
 //! Every file in `outlive/refused` built and read freed memory before the check existed
-//! (issue 256), or stopped later in the build. Every file in `outlive/accepted` is safe.
+//!, or stopped later in the build. Every file in `outlive/accepted` is safe.
 
 use std::io::Write;
 use std::path::PathBuf;
