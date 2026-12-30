@@ -1,0 +1,16 @@
+const LOW: i64 = 0
+fn half(n: i64) -> i64 requires n > 0 { n / 2 }
+fn third(xs: &[i64]) -> i64 requires xs.len() > 2 { xs[2] }
+fn root(x: f64) -> f64 requires x >= 0.0 { x }
+fn part(a: usize, b: usize) -> usize requires a <= b && b < 100 { b - a }
+fn neg(n: i64) -> i64 requires n < 0 { half(n) }
+fn word(s: &[u8]) -> u8 requires s.len > 0 { s[0] }
+println(half(0))
+println(half(LOW))
+let k = -3
+println(k.half())
+println(third([1, 2]))
+println(root(-1.5))
+println(part(3, 2))
+println(part(3, 200))
+println(word(""))

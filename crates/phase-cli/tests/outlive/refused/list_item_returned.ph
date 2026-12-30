@@ -1,0 +1,2 @@
+fn longest(xs: &StrList) -> tensor<u8>[0] { region r { let cnt = alloc<i64>(4) in r; let mut b = 0; for i in 0..xs.n { cnt[0] += 1; if xs[i].len > xs[b].len { b = i } }; xs[b] } }
+fn main() -> i32 { let mut xs = list(); sl_push_str(&mut xs, "hi"); sl_push_str(&mut xs, "world again"); let n = cli_arg_count() as usize; let best = longest(&xs); region b { let w = alloc<u8>(64 * n) in b; for j in 0..w.len { w[j] = 90 }; println("{best} {w[1]}") }; 0 }

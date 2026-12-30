@@ -1,0 +1,102 @@
+# One check per line: tool | how | command. @ is the tool.
+# same: the Phase tool and the one your system ships must print the same bytes and give the same exit code.
+# loose: the same, but the number of spaces may differ (wc and uniq pad their columns in their own way).
+# back: the command must print the contents of words.txt again.
+# yes: the command must end well. no: it must refuse.
+awk | same | @ -F, 'NR > 1 { t[$2] += $3 } END { print t["tea"], t["cake"], NR }' sales.csv
+awk | same | @ '{ print NF ": " toupper($1) }' words.txt
+awk | same | @ 'length($0) > 20 { n++; print substr($0, 1, 12) } END { printf "%d %.3f\n", n, n / NR }' words.txt
+base64 | same | @ < photo.bin | tr -d '\n'
+base64 | back | @ < words.txt | @ -d
+basename | same | @ /usr/lib/thing.txt .txt
+basename | same | @ /usr/lib/
+cat | same | @ words.txt sales.csv
+cat | same | @ -n words.txt
+cat | same | @ - < photo.bin
+cat | same | @ missing.txt 2> /dev/null
+cksum | same | @ words.txt photo.bin
+cmp | same | @ words.txt words.txt
+cmp | same | @ -s words.txt sales.csv
+col | same | @ -b < sales.csv
+col | same | @ -bx < tabs.txt
+colrm | same | @ 3 8 < words.txt
+comm | same | @ a.txt b.txt
+comm | same | @ -12 a.txt b.txt
+csplit | same | @ -s -f part words.txt 5 12 && cat part00 part01 part02
+cut | same | @ -d, -f2,3 sales.csv
+cut | same | @ -c 2-9 words.txt
+cut | same | @ -b 1,3-5 sales.csv
+diff | same | @ -u --label a --label b a.txt b.txt
+diff | same | @ -u --label a --label b words.txt words.txt
+dirname | same | @ /usr/lib/thing.txt
+dirname | same | @ thing.txt
+expand | same | @ -t 4 tabs.txt
+expand | same | @ tabs.txt
+find | same | @ tree -name '*.txt' | sort
+find | same | @ tree -type d | sort
+find | same | @ tree -maxdepth 1 -type f | sort
+fold | same | @ -w 17 words.txt
+fold | same | @ -s -w 17 words.txt
+gzip | back | @ -c words.txt | gzip -dc
+gzip | back | gzip -c words.txt | @ -dc
+gzip | no | @ -t words.txt 2> /dev/null
+head | same | @ -n 3 words.txt
+head | same | @ -c 100 photo.bin
+join | same | @ -t, one.csv two.csv
+join | same | @ -t, -a 1 one.csv two.csv
+jq | same | @ '.people | map(.age) | add' shop.json
+jq | same | @ -r '.people[] | select(.age > 30) | "\(.name) \(.age)"' shop.json
+jq | same | @ -c '.people | sort_by(.name) | map({name, old: (.age >= 40)})' shop.json
+jq | same | @ '.' shop.json
+jq | same | @ -c '.people | group_by(.city) | map([.[0].city, length])' shop.json
+look | same | @ co a.txt
+look | same | @ zz a.txt
+nl | same | @ -ba words.txt
+od | loose | @ -An -tx1 photo.bin | tr -s ' \n' ' '
+paste | same | @ -d, a.txt b.txt
+paste | same | @ -s -d + a.txt
+patch | same | cp a.txt c.txt; @ -s c.txt change.diff; cat c.txt
+patch | no | cp words.txt c.txt; @ -s c.txt change.diff > /dev/null 2>&1
+pr | same | @ -t -2 -l 5 a.txt
+printf | same | @ '%05d|%-6s|%.2f|%x\n' 42 hi 3.14159 255
+rev | same | @ words.txt
+sed | same | @ 's/a\([a-z]\)/<\1>/g' words.txt
+sed | same | @ -n '3,6p' words.txt
+sed | same | @ -e '/^$/d' -e '1,2s/e/E/' words.txt
+seq | same | @ 5 -2 -5
+seq | same | @ -w 8 12
+sha256 | same | @ photo.bin
+sha256 | same | @ words.txt sales.csv
+sort | same | @ words.txt
+sort | same | @ -t, -k3,3n -k1,1 sales.csv
+sort | same | @ -rn numbers.txt
+sort | same | @ -u words.txt
+split | same | @ -l 4 words.txt s_ && cat s_aa s_ab
+strings | same | tr -d '\t' < photo.bin | @ -n 6
+tail | same | @ -n 4 words.txt
+tail | same | @ -c 33 words.txt
+tail | same | @ -n +5 words.txt
+tar | back | cp words.txt w.txt; @ -cf w.tar w.txt; rm w.txt; tar -xf w.tar; cat w.txt
+tar | back | cp words.txt w.txt; tar -cf w.tar w.txt; rm w.txt; @ -xf w.tar; cat w.txt
+tee | same | @ out.txt < words.txt > /dev/null; cat out.txt
+tr | same | @ a-z A-Z < words.txt
+tr | same | @ -d aeiou < words.txt
+tr | same | @ -s ' ' < tabs.txt
+tsort | yes | test "$(printf 'socks shoes\nshirt coat\ncoat hat\n' | @ | grep -n . | grep -cE 'socks|shoes|shirt|coat|hat')" = 5
+unexpand | same | @ -a -t 4 tabs.txt
+uniq | loose | sort words.txt | @ -c
+uniq | same | sort sales.csv | @ -d
+wc | loose | @ words.txt
+wc | loose | @ -l words.txt sales.csv
+wc | loose | @ -c < photo.bin
+xxd | same | @ photo.bin
+xxd | back | @ words.txt | @ -r
+yes | same | @ hi | head -n 5
+zip | back | @ pack words.txt w.zip --quiet; unzip -p w.zip
+zip | back | cp words.txt w.txt; zip -q w.zip w.txt; @ unpack w.zip out --quiet > /dev/null; cat out/w.txt
+zstd | back | @ compress words.txt w.zst -q > /dev/null; zstd -dcq w.zst
+zstd | back | @ compress words.txt w.zst -q > /dev/null; @ decompress w.zst w.out -q > /dev/null; cat w.out
+lz4 | back | @ compress words.txt w.lz4 -q > /dev/null; lz4 -dcq w.lz4
+lz4 | back | @ compress words.txt w.lz4 -q > /dev/null; @ decompress w.lz4 w.out -q > /dev/null; cat w.out
+qr | yes | @ --encode 'hello from Phase' --verify-annex-i --quiet > /dev/null
+qr | yes | @ --test-rs --quiet > /dev/null

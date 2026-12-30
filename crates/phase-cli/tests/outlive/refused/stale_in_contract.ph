@@ -1,0 +1,1 @@
+fn main() -> i32 { let n = cli_arg_count(); let b = tensor<f64>[3, 2](3.0); let z = tensor<f64>[2, 3](1.0); let mut r = &z; if n > 0 { let a = tensor<f64>[2, 3](2.0); r = &a }; let w = tensor<f64>[2, 3](50.0); let c = contract(r[i, j] -> [i]); println("{c[1]} {w[0, 0]}"); 0 }

@@ -1,0 +1,1 @@
+fn main() -> i32 { let mut xs = list(); sl_push_str(&mut xs, "hi"); sl_push_str(&mut xs, "world again"); let mut best = xs[0]; let n = cli_arg_count() as usize; region a { for w in xs { if w.len > best.len { best = w } } }; region b { let w = alloc<u8>(64 * n) in b; for j in 0..w.len { w[j] = 90 }; println("{best} {w[1]}") }; 0 }

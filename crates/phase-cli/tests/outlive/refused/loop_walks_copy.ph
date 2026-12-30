@@ -1,0 +1,1 @@
+fn main() -> i32 { let a = tensor<u8>[64](65); let mut b = tensor<u8>[64](66); let mut vs = [a.as_flat(), b.as_flat()]; let n = cli_arg_count() as usize; for v in vs { println("{v[n]}"); vs = [a.as_flat(), a.as_flat()]; b = tensor<u8>[64](67) }; println("{vs[1][n]}"); 0 }

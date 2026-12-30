@@ -1,0 +1,21 @@
+// prints: 9
+struct H { d: &mut [i32], n: i32 }
+fn ro(p: &mut [i32]) -> &[i32] { p }
+fn same(p: &mut [i32]) -> &mut [i32] { p }
+fn two(p: &mut [i32], q: &[i32]) -> &mut [i32] { p }
+fn cnt(p: &mut [i32]) -> usize { p.len }
+fn go(a: &mut [i32], b: &mut [i32]) -> i64 {
+  let k = two(a, b)
+  k[0usize] = b[0usize]
+  a[0usize] as i64
+}
+pub fn main() -> i32 {
+  region r {
+    let a: &mut [i32] = alloc<i32>(4usize) in r
+    let b: &mut [i32] = alloc<i32>(4usize) in r
+    for i in 0usize..4usize { a[i] = i as i32
+      b[i] = 9i32 }
+    print_i64(go(a, b))
+  }
+  0i32
+}

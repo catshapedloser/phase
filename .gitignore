@@ -1,0 +1,11 @@
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.log
+*.tmp
+.DS_Store
+.env
+.env.*

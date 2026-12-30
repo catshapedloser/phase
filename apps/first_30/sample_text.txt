@@ -1,0 +1,5 @@
+Phase is a fast systems programming language.
+It checks memory safety at compile time,
+and runs on multiple cores with par for.
+
+First 30 programs: word count, budget, quiz!
