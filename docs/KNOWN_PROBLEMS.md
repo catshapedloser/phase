@@ -20,9 +20,9 @@ Most of Phase was built and tested on Macs with Apple silicon. On Linux (x86-64)
 - `--sanitize` needs clang's own checking library, which Ubuntu keeps apart: `sudo apt install libclang-rt-18-dev`, with your clang's number.
 - Starting other programs (`std::proc`) and waiting on many connections at once (`std::net`) don't build on Linux yet. Reading, writing and listing files works.
 - Two of the big quantum simulator tests in `tests` (`std_core_quantum_sv_test.ph` and `std_core_quantum_v4_test.ph`) give different numbers on Linux than they should.
-- Windows and graphics (`std::window`, `std::gpu_metal`) are for Macs only.
+- App windows and graphics (`std::window`, `std::gpu_metal`) are for Macs only.
 
-Linux on ARM, Macs with Intel chips and Windows are untested.
+Linux on ARM and Macs with Intel chips are untested. On Windows, Phase works in [Ubuntu](WINDOWS.md) and not without it yet.
 
 ## The language
 

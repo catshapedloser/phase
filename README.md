@@ -42,7 +42,7 @@ cargo install --locked --force --path crates/phase-cli
 
 That takes a few minutes and gives you one command, `phasec`. Keep the folder: `phasec` reads its library from there. To get a newer Phase, run `git pull` there and install again. To remove it, run `cargo uninstall phase-cli` and delete the folder.
 
-On Windows, use Ubuntu inside WSL. Nobody has tested that yet.
+On Windows, Phase runs in Ubuntu, which Windows can install for you: [the steps](docs/WINDOWS.md). It doesn't run on Windows without Ubuntu yet.
 
 ## Your first program
 

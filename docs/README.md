@@ -1,6 +1,7 @@
 # Phase docs
 
 - [Start here](START_HERE.md): your first programs, about five minutes
+- [Phase on Windows](WINDOWS.md): through Ubuntu, step by step
 - [Known problems](KNOWN_PROBLEMS.md): what breaks today, and ways around it
 
 Look things up:
