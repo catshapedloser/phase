@@ -295,3 +295,61 @@ fn safety_lists_hold() {
         better.join("\n")
     );
 }
+
+/// What the library asks for that Windows can't do yet. Shorten it when `win_abi.ph` learns one.
+const NOT_ON_WINDOWS: &[(&str, &[&str])] = &[
+    ("rt_abi.ph", &[]),
+    ("rt.ph", &[]),
+    ("mmap_rt.ph", &[]),
+    ("posix_dir.ph", &[]),
+    ("posix_fs.ph", &["getfsstat"]),
+    // The Mac's own ways to look at itself. Linux doesn't have them either.
+    ("env_rt.ph", &[
+        "getloadavg", "host_processor_info", "host_statistics64", "mach_host_self", "mach_timebase_info", "sysctl",
+        "sysctlbyname", "task_self_trap", "task_set_special_port", "vm_deallocate",
+    ]),
+    ("par_abi.ph", &[]),
+];
+
+/// Nobody here builds for Windows every day, so a new system call can break every program there
+/// without a word (issue 445). The answers are written down in `std/core/win_abi.ph`: this reads them
+/// and what the library and the programs in `prints/` ask for. No Windows needed.
+#[test]
+fn windows_answers_what_phase_asks_for() {
+    let core = root().join("std/core");
+    let windows = phase_codegen::WindowsAnswers::read(&core).expect("std/core/win_abi.ph");
+    let mut wrong = String::new();
+    for (file, known) in NOT_ON_WINDOWS {
+        let missing = windows.missing_for(file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        if missing != *known {
+            wrong += &format!("  std/core/{file} asks for {missing:?}, and the list says {known:?}\n");
+        }
+    }
+    let mut programs = 0;
+    for entry in std::fs::read_dir(root().join("tests/safety/prints")).unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_none_or(|e| e != "ph") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&file).unwrap();
+        let Ok(tokens) = phase_lexer::tokenize(0, &src) else { continue };
+        let Ok(program) = phase_parser::parse_program(&tokens) else { continue };
+        let Ok(hir) = phase_hir::check_program(&program) else { continue };
+        let name = file.file_name().unwrap().to_string_lossy();
+        let Ok(ir) = phase_codegen::emit_llvm_ir(&program, &hir, phase_codegen::Target::WindowsX86_64, &name) else { continue };
+        programs += 1;
+        // What a test program asks for by itself, in its own `extern "C"`, says nothing about Phase.
+        let mut missing = windows.missing_in(&ir);
+        missing.retain(|n| !src.contains(&format!("fn {n}(")));
+        if !missing.is_empty() {
+            wrong += &format!("  tests/safety/prints/{name} asks for {missing:?}\n");
+        }
+    }
+    println!("Windows: {programs} programs looked at");
+    assert!(programs > 100, "only {programs} programs could be looked at");
+    assert!(
+        wrong.is_empty(),
+        "Phase asks the system for something Windows has no answer to:\n{wrong}\
+         Answer it in std/core/win_abi.ph as `pub fn phase_win_NAME`, or no program that uses it builds for Windows."
+    );
+}

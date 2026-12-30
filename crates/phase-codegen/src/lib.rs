@@ -18,7 +18,7 @@ use thiserror::Error;
 
 pub use build_cache::{BuildCache, BuildKey, BuildOutput};
 pub use types::Target;
-pub use windows::program_path;
+pub use windows::{program_path, WindowsAnswers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DylibLinkMode {

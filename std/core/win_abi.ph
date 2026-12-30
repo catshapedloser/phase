@@ -42,6 +42,7 @@ extern "C" {
   fn VirtualFree(at: *mut u8, n: usize, how: u32) -> i32;
   fn GetProcessHeap() -> *mut u8;
   fn HeapAlloc(heap: *mut u8, flags: u32, n: usize) -> *mut u8;
+  fn HeapReAlloc(heap: *mut u8, flags: u32, p: *mut u8, n: usize) -> *mut u8;
   fn HeapFree(heap: *mut u8, flags: u32, p: *mut u8) -> i32;
   fn GetFileInformationByHandle(h: *mut u8, out: *mut u8) -> i32;
   fn GetFileInformationByHandleEx(h: *mut u8, what: i32, out: *mut u8, n: u32) -> i32;
@@ -164,6 +165,129 @@ fn give(at: usize) {
   if at != NONE { let _ = HeapFree(GetProcessHeap(), 0u32, at as *mut u8) }
 }
 
+// Memory a program asks for. All six calls belong together: `free` gets what any of them made, from
+// Phase or from the C files, which phasec sends here too. Windows lines memory up to 16 bytes at
+// most, so each piece carries 16 bytes in front of it: where it really starts, marked so `free` can
+// tell it from memory that somebody else's library made, and how long it is.
+
+const MADE_HERE: u64 = 5782993514372185137u64
+const FRONT: usize = 16usize
+
+fn make(align: usize, n: usize, flags: u32) -> usize {
+  let line: usize = if align < FRONT { FRONT } else { align }
+  let spare: usize = if line == FRONT { FRONT } else { FRONT + line }
+  if n > 9223372036854775807usize - spare { return NONE }
+  let raw = HeapAlloc(GetProcessHeap(), flags, n + spare) as usize
+  if raw == NONE { return NONE }
+  let at = (raw + FRONT + line - 1usize) & (BAD ^ (line - 1usize))
+  poke64(at - 16usize, (raw as u64) ^ MADE_HERE)
+  poke64(at - 8usize, n as u64)
+  at
+}
+
+// Where the piece at `at` really starts, or 0 when it wasn't made here.
+fn start_of(at: usize) -> usize {
+  let raw = (peek64(at - 16usize) ^ MADE_HERE) as usize
+  if raw < at && at - raw >= FRONT && at - raw <= 2147483648usize && raw % FRONT == 0usize { raw } else { NONE }
+}
+
+fn is_power_of_two(n: usize) -> bool { n != 0usize && (n & (n - 1usize)) == 0usize }
+
+pub fn phase_win_malloc(n: usize) -> *mut u8 { make(FRONT, n, 0u32) as *mut u8 }
+
+pub fn phase_win_calloc(count: usize, size: usize) -> *mut u8 {
+  if size != 0usize && count > BAD / size { return NONE as *mut u8 }
+  make(FRONT, count * size, 8u32) as *mut u8
+}
+
+pub fn phase_win_aligned_alloc(align: usize, n: usize) -> *mut u8 {
+  if !is_power_of_two(align) || align > 1073741824usize { return NONE as *mut u8 }
+  make(align, n, 0u32) as *mut u8
+}
+
+pub fn phase_win_posix_memalign(out: *mut u8, align: usize, n: usize) -> i32 {
+  if !is_power_of_two(align) || align < 8usize || align > 1073741824usize { return 22i32 }
+  let at = make(align, n, 0u32)
+  if at == NONE { return 12i32 }
+  poke64(out as usize, at as u64)
+  0i32
+}
+
+pub fn phase_win_free(p: *mut u8) {
+  let at = p as usize
+  if at == NONE { return }
+  let raw = start_of(at)
+  // A library's own memory comes from the same heap, without the 16 bytes in front.
+  give(if raw == NONE { at } else { raw })
+}
+
+pub fn phase_win_realloc(p: *mut u8, n: usize) -> *mut u8 {
+  let at = p as usize
+  if at == NONE { return phase_win_malloc(n) }
+  if n > 9223372036854775807usize - FRONT { return NONE as *mut u8 }
+  let raw = start_of(at)
+  if raw == NONE { return HeapReAlloc(GetProcessHeap(), 0u32, p, n) }
+  if at - raw == FRONT {
+    let moved = HeapReAlloc(GetProcessHeap(), 0u32, raw as *mut u8, n + FRONT) as usize
+    if moved == NONE { return NONE as *mut u8 }
+    poke64(moved, (moved as u64) ^ MADE_HERE)
+    poke64(moved + 8usize, n as u64)
+    return (moved + FRONT) as *mut u8
+  }
+  let fresh = make(FRONT, n, 0u32)
+  if fresh == NONE { return NONE as *mut u8 }
+  let old = peek64(at - 8usize) as usize
+  let _ = memcpy(fresh as *mut u8, at as *u8, if old < n { old } else { n })
+  give(raw)
+  fresh as *mut u8
+}
+
+// Text that is not the name of a file, letter for letter in UTF-16, however long it is. Fresh
+// memory, or 0 when it isn't UTF-8 or there's no room.
+fn wide_text(text: usize) -> usize {
+  let n = text_len(text)
+  if n > 1000000000usize { return NONE }
+  let w = take((n + 1usize) * 2usize)
+  if w == NONE { return NONE }
+  if MultiByteToWideChar(UTF8, 8u32, text as *u8, -1i32, w as *mut u8, (n + 1usize) as i32) == 0i32 {
+    give(w)
+    return NONE
+  }
+  w
+}
+
+fn units(w: usize) -> usize {
+  let mut n: usize = 0usize
+  while peek16(w + n * 2usize) != 0usize { n += 1usize }
+  n
+}
+
+// The name of a setting. It can't be empty or hold `=`, the same as on Linux.
+fn wide_setting(name: usize) -> usize {
+  if name == NONE || peek8(name) == 0u8 { return NONE }
+  let mut i: usize = 0usize
+  while peek8(name + i) != 0u8 {
+    if peek8(name + i) == 61u8 { return NONE }
+    i += 1usize
+  }
+  wide_text(name)
+}
+
+// Windows takes `report: final.txt` as a hidden side room of a file called `report`. Text put there
+// looks lost, so such a name can't be used. The colon after a drive letter is fine.
+fn has_side_room(w: usize) -> bool {
+  let long = (peek16(w) == 92usize || peek16(w) == 47usize) && units(w) > 4usize && peek16(w + 4usize) == 63usize
+  let drive: usize = if long { 5usize } else { 1usize }
+  let mut i: usize = 0usize
+  loop {
+    let c = peek16(w + i * 2usize)
+    if c == 0usize { return false }
+    if c == 58usize && i != drive { return true }
+    i += 1usize
+  }
+  false
+}
+
 // Names. `wide` gives fresh memory with the name in UTF-16, or 0; hand it back with `give`.
 
 fn wide(name: usize) -> usize {
@@ -184,7 +308,7 @@ fn wide(name: usize) -> usize {
       from = name + (if after == 47u8 { 5usize } else { 4usize })
     }
   }
-  if MultiByteToWideChar(UTF8, 8u32, from as *u8, -1i32, (w + at * 2usize) as *mut u8, 32768i32 - (at as i32)) == 0i32 {
+  if MultiByteToWideChar(UTF8, 8u32, from as *u8, -1i32, (w + at * 2usize) as *mut u8, 32768i32 - (at as i32)) == 0i32 || has_side_room(w) {
     give(w)
     return NONE
   }
@@ -709,6 +833,28 @@ pub fn phase_win_link(oldpath: *u8, newpath: *u8) -> i32 {
   if ok != 0i32 { 0i32 } else { -1i32 }
 }
 
+// What `target` is, looked at from the folder that the link `link` is in, the way the link will.
+fn attributes_from(link: usize, target: usize) -> u32 {
+  let first = peek16(target)
+  if first == 92usize || peek16(target + 2usize) == 58usize { return GetFileAttributesW(target as *u8) }
+  let mut keep: usize = 0usize
+  let n = units(link)
+  let mut i: usize = 0usize
+  while i < n {
+    let c = peek16(link + i * 2usize)
+    if c == 92usize || c == 47usize || (c == 58usize && i == 1usize) { keep = i + 1usize }
+    i += 1usize
+  }
+  let more = units(target) + 1usize
+  let full = take((keep + more) * 2usize)
+  if full == NONE { return NO_FILE }
+  let _ = memcpy(full as *mut u8, link as *u8, keep * 2usize)
+  let _ = memcpy((full + keep * 2usize) as *mut u8, target as *u8, more * 2usize)
+  let there = GetFileAttributesW(full as *u8)
+  give(full)
+  there
+}
+
 pub fn phase_win_symlink(target: *u8, linkpath: *u8) -> i32 {
   let a = wide(target as usize)
   let b = wide(linkpath as usize)
@@ -720,7 +866,7 @@ pub fn phase_win_symlink(target: *u8, linkpath: *u8) -> i32 {
       if peek16(a + i) == 47usize { poke16(a + i, 92usize) }
       i += 2usize
     }
-    let there = GetFileAttributesW(a as *u8)
+    let there = attributes_from(b, a)
     let folder: u32 = if there != NO_FILE && (there & IS_FOLDER) != 0u32 { 1u32 } else { 0u32 }
     ok = CreateSymbolicLinkW(b as *u8, a as *u8, folder | 2u32)
   }
@@ -1060,7 +1206,7 @@ pub fn phase_win_localtime_r(clock: *u8, result: *mut u8) -> *mut u8 {
 // Settings (environment variables), chance and names.
 
 pub fn phase_win_getenv(name: *u8) -> *u8 {
-  let w = wide(name as usize)
+  let w = wide_setting(name as usize)
   if w == NONE { return NONE as *u8 }
   let n = GetEnvironmentVariableW(w as *u8, NONE as *mut u8, 0u32)
   if n == 0u32 {
@@ -1084,13 +1230,13 @@ pub fn phase_win_getenv(name: *u8) -> *u8 {
 }
 
 pub fn phase_win_setenv(name: *u8, value: *u8, overwrite: i32) -> i32 {
-  let w = wide(name as usize)
+  let w = wide_setting(name as usize)
   if w == NONE { return -1i32 }
   let mut ok: i32 = 1i32
   if overwrite != 0i32 || GetEnvironmentVariableW(w as *u8, NONE as *mut u8, 0u32) == 0u32 {
-    let v = wide(value as usize)
-    let empty: [u16; 1] = [0u16]
-    ok = SetEnvironmentVariableW(w as *u8, if v == NONE { &empty[0] as *u8 } else { v as *u8 })
+    let v = wide_text(value as usize)
+    // Windows keeps 32766 letters at most, and doesn't always say so when it drops the rest.
+    ok = if v == NONE || units(v) > 32766usize { 0i32 } else { SetEnvironmentVariableW(w as *u8, v as *u8) }
     give(v)
   }
   give(w)
@@ -1098,7 +1244,7 @@ pub fn phase_win_setenv(name: *u8, value: *u8, overwrite: i32) -> i32 {
 }
 
 pub fn phase_win_unsetenv(name: *u8) -> i32 {
-  let w = wide(name as usize)
+  let w = wide_setting(name as usize)
   if w == NONE { return -1i32 }
   let _ = SetEnvironmentVariableW(w as *u8, NONE as *u8)
   give(w)

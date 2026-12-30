@@ -10,6 +10,7 @@ use std::arch::{crc32_step_u64, crc32_step_u32, crc32_step_u8, reverse_bits_u32}
 // Minimal `extern "C"` POSIX I/O block for macOS libSystem syscalls.
 
 use std::fs::{
+  name_means_the_same_here,
   open_ro,
   creat_file,
   read_fd_range,
@@ -2359,7 +2360,7 @@ fn parse_gzip_header_meta(
       let nlen: usize = p - start
       let is_dot: bool = (nlen == 1usize && start < src.len() && src[start] == 46u8)
       let is_dotdot: bool = (nlen == 2usize && start + 1usize < src.len() && src[start] == 46u8 && src[start + 1usize] == 46u8)
-      if nlen > 0usize && nlen <= 255usize && !has_slash && !is_dot && !is_dotdot {
+      if nlen > 0usize && nlen <= 255usize && !has_slash && !is_dot && !is_dotdot && name_means_the_same_here(src, start, nlen) {
         let mut k: usize = 0usize
         while k < nlen && start + k < src.len() {
           out_name[k] = src[start + k]

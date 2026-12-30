@@ -45,6 +45,7 @@
 //   7 = hunk body line counts do not match header old_len/new_len
 
 use std::fs::{
+  name_means_the_same_here,
   open_rw,
   open_flag_rdonly,
   open_flag_wronly,
@@ -2617,7 +2618,7 @@ fn validate_and_norm_patch_path(
     return false
   }
   // Reject leading '/' BEFORE stripping (blocks --- /etc/passwd even with -p1)
-  if raw[roff] == 47u8 {
+  if raw[roff] == 47u8 || !name_means_the_same_here(raw, roff, rlen) {
     return false
   }
   // Reject NUL, control chars, and any '..' component BEFORE stripping

@@ -288,6 +288,15 @@ fn rt_linux_is_arm() -> bool {
   u[260usize] == 97u8
 }
 
+// Phase's own Windows layer answers `uname` there with "Windows" (std/core/win_abi.ph).
+pub fn rt_on_windows() -> bool {
+  let mut u = tensor<u8>[1536usize](0u8)
+  unsafe {
+    let _rc: i32 = uname(&mut u[0usize] as *mut u8)
+  }
+  u[0usize] == 87u8 && u[1usize] == 105u8 && u[2usize] == 110u8
+}
+
 fn rt_open_flags(mac: i32) -> i32 {
   if !rt_on_linux() {
     return mac

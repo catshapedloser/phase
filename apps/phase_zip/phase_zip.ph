@@ -29,6 +29,7 @@ use std::fs::{open_ro, fstat_fields, creat_file, read_fd_range, write_fd_range, 
 
 use std::env::{env_is_nonempty};
 use std::fs::{
+  name_means_the_same_here,
   write_fd_range,
   mkdir_path,
   lstat_full_fields,
@@ -2070,7 +2071,7 @@ fn is_safe_zip_path(buf: &[u8], off: usize, len: usize) -> bool {
   if len == 0usize || len > 4094usize { return false }
   if buf[off] == 47u8 || buf[off] == 92u8 { return false }
   if len >= 2usize && buf[off + 1usize] == 58u8 { return false } // drive prefix C:
-  if has_control_or_backslash(buf, off, len) { return false }
+  if has_control_or_backslash(buf, off, len) || !name_means_the_same_here(buf, off, len) { return false }
   let mut i: usize = 0usize
   while i < len {
     let mut j: usize = i
@@ -2120,7 +2121,7 @@ fn is_safe_symlink_target(
 ) -> bool {
   if tgt_len == 0usize || tgt_len > 4093usize { return false }
   if tgt_buf[tgt_off] == 47u8 || tgt_buf[tgt_off] == 92u8 { return false }
-  if has_control_or_backslash(tgt_buf, tgt_off, tgt_len) { return false }
+  if has_control_or_backslash(tgt_buf, tgt_off, tgt_len) || !name_means_the_same_here(tgt_buf, tgt_off, tgt_len) { return false }
   let mut depth: usize = zip_path_parent_depth(path_buf, path_off, path_len)
   let mut seen_normal: bool = false
   let mut i: usize = 0usize

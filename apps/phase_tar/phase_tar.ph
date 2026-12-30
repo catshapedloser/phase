@@ -23,6 +23,7 @@
 //     only, NO_COLOR=1 clean, pure ASCII LF
 
 use std::fs::{
+  name_means_the_same_here,
   open_rw,
   open_flag_rdonly,
   creat_file,
@@ -1240,8 +1241,8 @@ fn validate_and_norm_extract_path(
   if rlen == 0usize || rlen >= PATH_MAX_LEN {
     return false
   }
-  // Reject leading '/' (absolute path)
-  if raw[0usize] == 47u8 {
+  // Reject leading '/' (absolute path), and what only Windows reads as a way out
+  if raw[0usize] == 47u8 || !name_means_the_same_here(raw, 0usize, rlen) {
     return false
   }
   // Check for NUL bytes anywhere
@@ -1320,7 +1321,7 @@ fn validate_symlink_target(
   if tlen == 0usize || tlen >= PATH_MAX_LEN {
     return false
   }
-  if target[0usize] == 47u8 {
+  if target[0usize] == 47u8 || !name_means_the_same_here(target, 0usize, tlen) {
     return false
   }
   let mut i: usize = 0usize

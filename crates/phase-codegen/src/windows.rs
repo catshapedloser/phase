@@ -14,17 +14,16 @@ const PREFIX: &str = "phase_win_";
 const TYPED_ROOM: &str = "@phase_win_typed_room = internal global [16384 x i8] zeroinitializer, align 16\n\
 define internal ptr @phase_win_typed() {\n  ret ptr @phase_win_typed_room\n}\n";
 
-/// What `runtime/phase_rt.c` and its neighbours expect of a C library and MinGW doesn't have.
+/// What `runtime/phase_rt.c` and its neighbours expect of a C library and MinGW doesn't have. Memory
+/// goes to the same six answers in `win_abi.ph` that Phase code gets, so either side can free it.
 const C_NAMES: &str = "#include <malloc.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n\
 long long phase_win_sysconf(int);\n\
 #define _SC_NPROCESSORS_ONLN 84\n#define sysconf(name) ((long)phase_win_sysconf(name))\n\
-#define aligned_alloc(align, size) _aligned_malloc(size, align)\n\
-#define posix_memalign(out, align, size) ((*(out) = _aligned_malloc(size, align)) ? 0 : 12)\n\
-static inline void *phase_win_zeroed(size_t n, size_t size) {\n\
-  size_t all = n * size;\n  if (size != 0 && all / size != n) return NULL;\n\
-  void *p = _aligned_malloc(all, 16);\n  if (p) __builtin_memset(p, 0, all);\n  return p;\n}\n\
-#define malloc(size) _aligned_malloc(size, 16)\n#define calloc(n, size) phase_win_zeroed(n, size)\n\
-#define free _aligned_free\n#define ftrylockfile(f) ((void)(f), 0)\n#define funlockfile(f) ((void)(f))\n";
+void *phase_win_malloc(size_t);\nvoid *phase_win_calloc(size_t, size_t);\nvoid *phase_win_realloc(void *, size_t);\n\
+void *phase_win_aligned_alloc(size_t, size_t);\nint phase_win_posix_memalign(void *, size_t, size_t);\nvoid phase_win_free(void *);\n\
+#define malloc phase_win_malloc\n#define calloc phase_win_calloc\n#define realloc phase_win_realloc\n\
+#define aligned_alloc phase_win_aligned_alloc\n#define posix_memalign phase_win_posix_memalign\n#define free phase_win_free\n\
+#define ftrylockfile(f) ((void)(f), 0)\n#define funlockfile(f) ((void)(f))\n";
 
 /// Stands in for `sys/mman.h` and for the few file calls of `phase_llm_kv_mtp.c`, the part that
 /// keeps files mapped into memory. `phase_win_fstat` fills in what Linux on Intel does: 144 bytes,
@@ -99,9 +98,10 @@ fn send_to_windows(ir: &str, answered: &HashSet<&str>) -> String {
         rest = &rest[at + 1..];
         let name = name_at(rest);
         let whole = !rest[name.len()..].starts_with(['.', '$']);
-        // Text in the program is written `c"mail@open"`; there an `@` follows a letter or a quote.
-        let is_name = out[..out.len() - 1].ends_with([' ', '(', ',']) || out.len() == 1;
-        if whole && is_name && away.contains(name) {
+        // A text in the program is written `c"mail @open"`. A quote inside one is written `\22`, so an
+        // odd number of quotes since the line began means this `@` is part of a text.
+        let in_text = || out[out.rfind('\n').unwrap_or(0)..].bytes().filter(|b| *b == b'"').count() % 2 == 1;
+        if whole && away.contains(name) && !in_text() {
             out.push_str(if name == EXACT_NUMBERS.0 { EXACT_NUMBERS.1 } else { PREFIX });
         }
     }
@@ -259,6 +259,57 @@ pub(crate) fn build_program(
     Ok(())
 }
 
+/// C names that MinGW's own libraries have on every Windows.
+const FROM_MINGW: &[&str] = &[
+    "abort", "abs", "atexit", "exit", "memcmp", "memcpy", "memmove", "memset", "snprintf", "strerror", "strftime", "strlen", "strtol",
+    "toupper", "acos", "asin", "atan", "atan2", "cbrt", "ceil", "cos", "cosh", "exp", "exp2", "expf", "floor", "fmod",
+    "hypot", "ldexp", "ldexpf", "log", "log10", "log1p", "log2", "pow", "round", "sin", "sinh", "sqrt", "sqrtf", "tan",
+    "tanh", "trunc", "pthread_atfork", "pthread_create", "pthread_detach", "pthread_join", "pthread_mutex_lock",
+    "pthread_mutex_trylock", "pthread_mutex_unlock", "sem_init", "sem_post", "sem_trywait", "sem_wait",
+];
+
+/// Every name that `std/core/win_abi.ph` answers for. It needs no Windows and no MinGW, so a test on
+/// a Mac or Linux can tell when a change asks the system for something that Windows has no answer to.
+pub struct WindowsAnswers {
+    names: HashSet<String>,
+    core: PathBuf,
+    opts: CompileOptions,
+}
+
+impl WindowsAnswers {
+    pub fn read(core: &Path) -> Result<Self, CodegenError> {
+        let opts = CompileOptions { target: Target::WindowsX86_64, ..CompileOptions::default() };
+        let ir = runtime_part_ir(&core.join("win_abi.ph"), TYPED_ROOM, false, false, &opts)?;
+        let names = names_after(&ir, "define ").into_iter().filter_map(|n| n.strip_prefix(PREFIX)).map(str::to_string);
+        Ok(Self { names: names.collect(), core: core.to_path_buf(), opts })
+    }
+
+    /// What a part of the library, such as `rt_abi.ph`, asks for in vain on Windows.
+    pub fn missing_for(&self, core_file: &str) -> Result<Vec<String>, CodegenError> {
+        Ok(self.missing_in(&runtime_part_ir(&self.core.join(core_file), "", false, false, &self.opts)?))
+    }
+
+    /// The same for a whole program. Phase's own runtime (`phase_...`) isn't the system.
+    pub fn missing_in(&self, ir: &str) -> Vec<String> {
+        let mut missing: Vec<String> = names_after(ir, "declare ")
+            .into_iter()
+            .filter(|n| !n.is_empty() && *n != "llvm" && !n.starts_with("phase_"))
+            .filter(|n| !self.names.contains(*n) && !FROM_MINGW.contains(n))
+            .filter(|n| calls(ir, n))
+            .map(str::to_string)
+            .collect();
+        missing.sort_unstable();
+        missing
+    }
+}
+
+fn calls(ir: &str, name: &str) -> bool {
+    let wanted = format!("@{name}");
+    ir.lines()
+        .filter(|l| !l.starts_with("declare ") && !l.starts_with(';') && !l.starts_with('@'))
+        .any(|l| l.match_indices(&wanted).any(|(at, _)| name_at(&l[at + 1..]) == name))
+}
+
 fn names_used(ir: &str) -> HashSet<&str> {
     ir.lines()
         .filter(|l| !l.starts_with("declare ") && !l.starts_with(';'))
@@ -288,6 +339,8 @@ define i64 @read(i64 %x) {\n  %a = call i32 @open(ptr %p, i32 0)\n  %b = call i6
         let got = send_to_windows(ir, &HashSet::from(["open", "read"]));
         assert!(got.contains("declare i32 @phase_win_open(ptr"), "{got}");
         assert!(got.contains("call i32 @phase_win_open(ptr %p"), "{got}");
+        let said = send_to_windows("@s = constant [9 x i8] c\"me @open()\"\ndeclare i32 @open(ptr, i32)\n", &HashSet::from(["open"]));
+        assert!(said.contains("me @open()") && said.contains("i32 @phase_win_open("), "{said}");
         assert!(got.contains("me@open()") && got.contains("@open_it()") && got.contains("call i64 @read(i64 1)"), "{got}");
     }
 

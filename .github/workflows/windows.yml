@@ -42,6 +42,13 @@ jobs:
       - name: Use it
         shell: pwsh
         run: ./.github/win-use.ps1
+      - name: Memory, settings and unpacking
+        if: always()
+        shell: pwsh
+        run: |
+          $env:Path = Get-Content "$env:RUNNER_TEMP\path.txt"
+          cargo test --release --locked -p phase-cli --test windows_e2e -- --nocapture 2>&1 | ForEach-Object { "$_" } | Select-String -NotMatch 'Compiling|Download|^warning' | Select-Object -Last 60
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: The command line tools
         if: always()
         shell: bash
@@ -56,6 +63,8 @@ jobs:
           export PATH="/usr/bin:/mingw64/bin:$(cygpath -p "$(cat "$RUNNER_TEMP/path.txt")"):$PATH"
           w=$(/usr/bin/bash .github/win-everyday.sh "$(which phasec)" "$RUNNER_TEMP/got.txt")
           tr -d '\r' < .github/win-expected.txt > "$RUNNER_TEMP/want.txt"
-          comm -12 "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/got.txt" | wc -l
+          same=$(comm -12 "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/got.txt" | wc -l); echo "$same the same"
           diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/got.txt" | tee "$RUNNER_TEMP/diff.txt" || true
           for n in $(grep '^>' "$RUNNER_TEMP/diff.txt" | cut -d' ' -f2 | head -40); do echo "--- $n"; head -c 300 "$w/$n.said" 2>/dev/null || true; head -c 300 "$w/$n/err" 2>/dev/null; tail -c 600 "$w/$n/log"; done || true
+          # 134 of 145 on 2026-12-30. The other 11 are explained in pull request 437.
+          [ "$same" -ge 134 ]

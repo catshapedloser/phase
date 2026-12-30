@@ -4,6 +4,7 @@
 // POSIX fd/dir operations to audited adapters in std/core/posix_fs.ph and std/core/posix_dir.ph.
 
 use std::core::posix_fs::{
+  rt_on_windows,
   rt_open_ro,
   rt_open_rw,
   rt_openat_rw,
@@ -513,3 +514,62 @@ pub fn realpath_bytes(path: &[u8], out: &mut [u8]) -> i64 { rt_realpath_bytes(pa
 pub fn statfs_raw(path: &[u8], out_buf: &mut [u8]) -> i32 { rt_statfs_raw(path, out_buf) }
 pub fn getfsstat_raw(out_buf: &mut [u8], max_entries: usize) -> i32 { rt_getfsstat_raw(out_buf, max_entries) }
 pub fn decode_statfs_arm64(raw: &[u8], off: usize, out_fields: &mut [u64]) -> i32 { rt_decode_statfs_arm64(raw, off, out_fields) }
+
+// Names that come out of a file: archives, patches, downloads.
+//
+// A program that unpacks such names checks them by splitting at `/` and refusing `..`. Windows reads
+// more into a name than that: `..\x` and `C:\x` lead out of the folder, `a:b` hides in a side room
+// of `a`, `.. ` is `..`, and `nul.txt` is no file at all. Ask this first, then do your own check.
+// On Linux and a Mac all of those are plain names, so there the answer is always yes.
+pub fn name_means_the_same_here(name: &[u8], from: usize, len: usize) -> bool {
+  !rt_on_windows() || name_means_the_same_on_windows(name, from, len)
+}
+
+fn small_letter(b: u8) -> u8 {
+  if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// Whether the `n` bytes at `at` are one of the names Windows keeps for devices.
+fn is_device_name(name: &[u8], at: usize, n: usize) -> bool {
+  if n < 3usize || n > 7usize || at > name.len() || n > name.len() - at { return false }
+  let mut code: u64 = 0u64
+  for i in 0usize..n { code = (code << 8u64) | (small_letter(name[at + i]) as u64) }
+  if n == 3usize { return code == 6516590u64 || code == 7369326u64 || code == 6387064u64 || code == 7239020u64 } // con prn aux nul
+  if n == 4usize {
+    let digit: u64 = code & 255u64
+    let port: u64 = code >> 8u64
+    return (port == 6516589u64 || port == 7106676u64) && digit >= 48u64 && digit <= 57u64 // com0 to lpt9
+  }
+  if n == 6usize { return code == 109330244922916u64 } // conin$
+  n == 7usize && code == 27988542801409060u64 // conout$
+}
+
+// The same question, asked about Windows from any system.
+pub fn name_means_the_same_on_windows(name: &[u8], from: usize, len: usize) -> bool {
+  if from > name.len() || len > name.len() - from { return false }
+  let mut part: usize = 0usize   // where this part of the name began
+  let mut stem: usize = 0usize   // how much of it comes before the first dot
+  let mut dotted: bool = false
+  for i in 0usize..(len + 1usize) {
+    let b: u8 = if i < len { name[from + i] } else { 47u8 }
+    if b < 32u8 || b == 92u8 || b == 58u8 { return false }
+    if b != 47u8 {
+      if b == 46u8 { dotted = true }
+      if !dotted { stem = i + 1usize - part }
+      continue
+    }
+    let n: usize = i - part
+    if n > 0usize {
+      // Windows drops dots and spaces at the end of a name. "." and ".." are for the caller to judge.
+      let last: u8 = name[from + i - 1usize]
+      let only_dots: bool = name[from + part] == 46u8 && last == 46u8 && n <= 2usize
+      if (last == 46u8 || last == 32u8) && !only_dots { return false }
+      while stem > 0usize && stem <= n && name[from + part + stem - 1usize] == 32u8 { stem -= 1usize }
+      if is_device_name(name, from + part, stem) { return false }
+    }
+    part = i + 1usize
+    stem = 0usize
+    dotted = false
+  }
+  true
+}
