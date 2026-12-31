@@ -480,19 +480,7 @@ impl FnEmitter<'_> {
         }
         keeping!(
             expr_vals,
-            proven_upper_bounds,
-            proven_min_slice_lens,
-            proven_const_u64,
-            proven_var_const_lt,
-            proven_sub_const,
-            proven_var_window,
-            proven_inbounds_slices,
-            proven_plus1_slices,
-            proven_var_lt,
-            proven_var_interior,
-            proven_mul_vars,
-            proven_mul3_vars,
-            proven_3d_idx,
+            facts,
             tensor_static_dims,
             closure_ast_bindings,
         )
@@ -536,7 +524,8 @@ impl FnEmitter<'_> {
             break_bb: run.stop.to_string(),
             aff_vars: Vec::new(),
         });
-        self.bind_var(l.var.to_string(), s.user.clone(), l.loop_ty.clone(), None);
+        // Both callers have already set down what is known about this loop variable.
+        self.bind_loop_var(l.var.to_string(), s.user.clone(), l.loop_ty.clone(), None);
         let val = self.emit_and_forget(|e| e.emit_block(l.body, Some(l.acc_ty)))?;
         if let Some(stk) = self.vars.get_mut(l.var) {
             stk.pop();

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use phase_ast::*;
 use phase_egraph::{ExecutionTarget, OptimizationPlan};
@@ -23,11 +24,14 @@ mod hw_intrinsics;
 mod lane_reduce;
 mod libm;
 mod lists;
+mod proofs;
 mod small_vectors;
 mod text;
 mod wuffs_bce;
 
 use lane_reduce::LaneLoop;
+use proofs::Proof;
+pub use proofs::test_proofs;
 use wuffs_bce::{BceEnv, IntTypeInfo, WuffsBceState};
 
 #[derive(Debug, Clone)]
@@ -495,6 +499,8 @@ struct ModuleEmitter {
     consts: HashMap<String, (ValType, Literal)>,
     const_exprs: HashMap<String, (ValType, Expr)>,
     consts_int: HashMap<String, i64>,
+    /// Whole number constants the range proofs may use: the value the program sees, and its type.
+    range_consts: HashMap<String, (i128, IntTypeInfo)>,
     consts_float: HashMap<String, f64>,
     decl_order_soas: Vec<String>,
     decl_order_structs: Vec<String>,
@@ -519,9 +525,7 @@ struct ModuleEmitter {
     qlicm_kernels: HashMap<String, HoistableQKernelInfo>,
     soa_alias_md: HashMap<String, Vec<(String, String)>>,
     assumes_emitted: usize,
-    bce_elided: usize,
-    bce_remaining: usize,
-    wuffs_bce_elided: usize,
+    checks: proofs::Checks,
     wuffs_bce_ns: u64,
     uses_arm64_crc: bool,
     uses_arm64_sha2: bool,
@@ -676,6 +680,7 @@ impl ModuleEmitter {
             consts: HashMap::new(),
             const_exprs: HashMap::new(),
             consts_int: HashMap::new(),
+            range_consts: HashMap::new(),
             consts_float: HashMap::new(),
             decl_order_soas: Vec::new(),
             decl_order_structs: Vec::new(),
@@ -698,9 +703,7 @@ impl ModuleEmitter {
             qlicm_kernels: HashMap::new(),
             soa_alias_md: HashMap::new(),
             assumes_emitted: 0,
-            bce_elided: 0,
-            bce_remaining: 0,
-            wuffs_bce_elided: 0,
+            checks: proofs::Checks::new(),
             wuffs_bce_ns: 0,
             uses_arm64_crc: false,
             uses_arm64_sha2: false,
@@ -2917,6 +2920,16 @@ impl ModuleEmitter {
                 if let Some(iv) = TypeCtx::eval_const_int_expr(value, &self.tctx.consts_int) {
                     self.tctx.consts_int.insert(name.clone(), iv);
                     self.consts_int.insert(name.clone(), iv);
+                }
+            }
+        }
+        for item in &prog.items {
+            if let ItemBody::Const { name, ty, value } = &item.body {
+                let Some(ty) = FnBceEnv::val_ty_int(&self.tctx.from_type_expr(ty)) else {
+                    continue;
+                };
+                if let Some(v) = wuffs_bce::const_value(value, ty, &self.range_consts) {
+                    self.range_consts.insert(name.clone(), (v, ty));
                 }
             }
         }
@@ -6416,6 +6429,7 @@ impl ModuleEmitter {
             expr_vals: HashMap::new(),
             temp_drop_trees: HashMap::new(),
             in_contract: false,
+            changes_held: false,
             promises: Vec::new(),
             is_user_main,
             in_fast_math,
@@ -6423,20 +6437,6 @@ impl ModuleEmitter {
             hoisted_region_ptrs: HashMap::new(),
             fn_reassigned_vars,
             fn_header_reassigned_vars,
-            proven_upper_bounds: HashMap::new(),
-            proven_min_slice_lens: HashMap::new(),
-            proven_const_u64: HashMap::new(),
-            proven_var_const_lt: HashMap::new(),
-            proven_sub_const: HashMap::new(),
-            proven_var_window: HashMap::new(),
-            proven_len_sum_ge: HashSet::new(),
-            proven_inbounds_slices: HashMap::new(),
-            proven_plus1_slices: HashMap::new(),
-            proven_var_lt: HashMap::new(),
-            proven_var_interior: HashMap::new(),
-            proven_mul_vars: HashMap::new(),
-            proven_mul3_vars: HashMap::new(),
-            proven_3d_idx: HashMap::new(),
             tensor_static_dims: HashMap::new(),
             closure_ast_bindings: HashMap::new(),
             ad_region_override: None,
@@ -6444,7 +6444,7 @@ impl ModuleEmitter {
             active_qregime,
             clifford_rng_alloca: None,
             hoisted_wv_calls: HashMap::new(),
-            wuffs_bce: WuffsBceState::new(),
+            facts: Facts::default(),
             const_eval_depth: 0,
             slice_ptr_roots: HashMap::new(),
             slot_slice_roots: HashMap::new(),
@@ -6552,6 +6552,9 @@ impl ModuleEmitter {
             }
         }
 
+        let aliased = wuffs_bce::names_written_through_borrows(body, &mut |c| fe.call_keeps_borrow(c));
+        fe.facts.wuffs_bce = WuffsBceState::with_aliased(aliased.into());
+
         // Checked `requires` guards with overflow checks for Add/Sub/Mul
         fe.in_contract = true;
         for cl in contracts {
@@ -6567,7 +6570,9 @@ impl ModuleEmitter {
                     fe.start_bb(&ok_bb);
                     fe.emit_assume(&b1.reg);
                     fe.record_proven_upper_bounds_from_cond(&cl.expr);
+                    fe.drop_aliased_facts();
                     fe.record_proven_min_slice_lens_from_requires(&cl.expr);
+                    fe.drop_aliased_facts();
                     fe.wuffs_record_requires(&cl.expr);
                 }
             }
@@ -6804,16 +6809,165 @@ impl ModuleEmitter {
             }
         }
         if std::env::var_os("PHASE_OPT_REPORT").is_some_and(|v| v == "1") {
+            let (elided, remaining, by_range) = self.checks.counts();
             eprintln!(
                 "phase-opt-report: assumes_emitted={} bce_elided={} bce_remaining={} wuffs_bce_elided={} wuffs_bce_ms={:.3}",
                 self.assumes_emitted,
-                self.bce_elided,
-                self.bce_remaining,
-                self.wuffs_bce_elided,
+                elided,
+                remaining,
+                by_range,
                 (self.wuffs_bce_ns as f64) / 1_000_000.0
             );
         }
         out
+    }
+}
+
+/// What is known about the variables at one point of the function being written out.
+///
+/// All of it is about one moment, so it is only ever copied, put back and joined as a whole. A
+/// table that a branch or a loop forgets to put back claims, after it, what was only true inside.
+#[derive(Debug, Clone, Default)]
+struct Facts {
+    proven_upper_bounds: HashMap<String, HashSet<String>>,
+    proven_min_slice_lens: HashMap<String, u64>,
+    proven_const_u64: HashMap<String, u64>,
+    proven_sub_const: HashMap<String, (String, u64)>,
+    proven_var_window: HashMap<String, (u64, String, u64)>,
+    proven_len_sum_ge: HashSet<(String, String, String)>,
+    proven_inbounds_slices: HashMap<String, HashSet<String>>,
+    proven_plus1_slices: HashMap<String, HashSet<String>>,
+    /// `v` is below each of these. A set, because a second `if v < m` doesn't end the first.
+    proven_var_lt: HashMap<String, HashSet<String>>,
+    proven_var_interior: HashMap<String, HashSet<String>>,
+    proven_mul_vars: HashMap<String, (String, String)>,
+    proven_mul3_vars: HashMap<String, (String, String, String)>,
+    proven_3d_idx: HashMap<String, (String, String, String, String, String, String)>,
+    wuffs_bce: WuffsBceState,
+}
+
+/// The variables an expression changes on its way, see `FnEmitter::hold_changed_by`.
+struct Held {
+    names: HashSet<String>,
+    before: Arc<HashSet<String>>,
+}
+
+impl Facts {
+    fn with_aliased(aliased: Arc<HashSet<String>>) -> Self {
+        Self {
+            wuffs_bce: WuffsBceState::with_aliased(aliased),
+            ..Self::default()
+        }
+    }
+
+    /// `name` has changed: nothing known about it holds any more.
+    fn forget(&mut self, name: &str) {
+        self.wuffs_bce.invalidate_var(name);
+        self.proven_upper_bounds.remove(name);
+        self.proven_inbounds_slices.remove(name);
+        self.proven_plus1_slices.remove(name);
+        for set in self.proven_upper_bounds.values_mut() {
+            set.remove(name);
+        }
+        for set in self.proven_inbounds_slices.values_mut() {
+            set.remove(name);
+        }
+        for set in self.proven_plus1_slices.values_mut() {
+            set.remove(name);
+        }
+        self.proven_min_slice_lens.remove(name);
+        self.proven_const_u64.remove(name);
+        self.proven_sub_const.remove(name);
+        self.proven_sub_const.retain(|_, (b, _)| b != name);
+        self.proven_var_window.remove(name);
+        self.proven_var_window.retain(|_, (_, b, _)| b != name);
+        self.proven_len_sum_ge.retain(|(b, l, sl)| b != name && l != name && sl != name);
+        self.proven_var_lt.remove(name);
+        self.proven_var_interior.remove(name);
+        for set in self.proven_var_lt.values_mut().chain(self.proven_var_interior.values_mut()) {
+            set.remove(name);
+        }
+        self.proven_mul_vars.remove(name);
+        self.proven_mul_vars.retain(|_, (a, b)| a != name && b != name);
+        self.proven_mul3_vars.remove(name);
+        self.proven_mul3_vars.retain(|_, (a, b, c)| a != name && b != name && c != name);
+        self.proven_3d_idx.remove(name);
+        self.proven_3d_idx.retain(|_, (z, y, x, sz, sy, sx)| {
+            z != name && y != name && x != name && sz != name && sy != name && sx != name
+        });
+    }
+
+    /// Until `settle`, nothing is known or learned about `names`.
+    fn hold(&mut self, names: HashSet<String>) -> Held {
+        let before = self.wuffs_bce.aliased().clone();
+        names.iter().for_each(|n| self.forget(n));
+        self.wuffs_bce.set_aliased(Arc::new(before.union(&names).cloned().collect()));
+        Held { names, before }
+    }
+
+    fn settle(&mut self, held: Held) {
+        held.names.iter().for_each(|n| self.forget(n));
+        self.wuffs_bce.set_aliased(held.before);
+    }
+
+    /// Where two ways through the program meet: only what both know.
+    fn join(a: &Self, b: &Self) -> Self {
+        fn sets(
+            a: &HashMap<String, HashSet<String>>,
+            b: &HashMap<String, HashSet<String>>,
+        ) -> HashMap<String, HashSet<String>> {
+            a.iter()
+                .filter_map(|(k, sa)| {
+                    let both: HashSet<String> = sa.intersection(b.get(k)?).cloned().collect();
+                    (!both.is_empty()).then(|| (k.clone(), both))
+                })
+                .collect()
+        }
+        fn same<V: Clone + PartialEq>(
+            a: &HashMap<String, V>,
+            b: &HashMap<String, V>,
+        ) -> HashMap<String, V> {
+            a.iter()
+                .filter(|&(k, va)| b.get(k) == Some(va))
+                .map(|(k, va)| (k.clone(), va.clone()))
+                .collect()
+        }
+        // Taken apart, so that a new table can't be left out here.
+        let Self {
+            proven_upper_bounds,
+            proven_min_slice_lens,
+            proven_const_u64,
+            proven_sub_const,
+            proven_var_window,
+            proven_len_sum_ge,
+            proven_inbounds_slices,
+            proven_plus1_slices,
+            proven_var_lt,
+            proven_var_interior,
+            proven_mul_vars,
+            proven_mul3_vars,
+            proven_3d_idx,
+            wuffs_bce,
+        } = a;
+        Self {
+            proven_upper_bounds: sets(proven_upper_bounds, &b.proven_upper_bounds),
+            proven_min_slice_lens: proven_min_slice_lens
+                .iter()
+                .filter_map(|(k, &la)| Some((k.clone(), la.min(*b.proven_min_slice_lens.get(k)?))))
+                .collect(),
+            proven_const_u64: same(proven_const_u64, &b.proven_const_u64),
+            proven_sub_const: same(proven_sub_const, &b.proven_sub_const),
+            proven_var_window: same(proven_var_window, &b.proven_var_window),
+            proven_len_sum_ge: proven_len_sum_ge.intersection(&b.proven_len_sum_ge).cloned().collect(),
+            proven_inbounds_slices: sets(proven_inbounds_slices, &b.proven_inbounds_slices),
+            proven_plus1_slices: sets(proven_plus1_slices, &b.proven_plus1_slices),
+            proven_var_lt: sets(proven_var_lt, &b.proven_var_lt),
+            proven_var_interior: sets(proven_var_interior, &b.proven_var_interior),
+            proven_mul_vars: same(proven_mul_vars, &b.proven_mul_vars),
+            proven_mul3_vars: same(proven_mul3_vars, &b.proven_mul3_vars),
+            proven_3d_idx: same(proven_3d_idx, &b.proven_3d_idx),
+            wuffs_bce: WuffsBceState::join(wuffs_bce, &b.wuffs_bce),
+        }
     }
 }
 
@@ -6834,6 +6988,8 @@ struct FnEmitter<'a> {
     expr_vals: HashMap<NodeId, IrVal>,
     temp_drop_trees: HashMap<NodeId, DropFlagTree>,
     in_contract: bool,
+    /// The expression being written out has its changes held already, see `with_changes_held`.
+    changes_held: bool,
     /// Where this function's `ensures` are written. The parser puts them on each answer it gives.
     promises: Vec<phase_lexer::Span>,
     is_user_main: bool,
@@ -6842,20 +6998,6 @@ struct FnEmitter<'a> {
     hoisted_region_ptrs: HashMap<NodeId, String>,
     fn_reassigned_vars: HashSet<String>,
     fn_header_reassigned_vars: HashSet<String>,
-    proven_upper_bounds: HashMap<String, HashSet<String>>,
-    proven_min_slice_lens: HashMap<String, u64>,
-    proven_const_u64: HashMap<String, u64>,
-    proven_var_const_lt: HashMap<String, u64>,
-    proven_sub_const: HashMap<String, (String, u64)>,
-    proven_var_window: HashMap<String, (u64, String, u64)>,
-    proven_len_sum_ge: HashSet<(String, String, String)>,
-    proven_inbounds_slices: HashMap<String, HashSet<String>>,
-    proven_plus1_slices: HashMap<String, HashSet<String>>,
-    proven_var_lt: HashMap<String, String>,
-    proven_var_interior: HashMap<String, String>,
-    proven_mul_vars: HashMap<String, (String, String)>,
-    proven_mul3_vars: HashMap<String, (String, String, String)>,
-    proven_3d_idx: HashMap<String, (String, String, String, String, String, String)>,
     tensor_static_dims: HashMap<String, Vec<Option<usize>>>,
     closure_ast_bindings: HashMap<String, Expr>,
     ad_region_override: Option<String>,
@@ -6863,7 +7005,7 @@ struct FnEmitter<'a> {
     active_qregime: QuantumRegime,
     clifford_rng_alloca: Option<String>,
     hoisted_wv_calls: HashMap<NodeId, (String, String, HoistableQKernelInfo)>,
-    wuffs_bce: WuffsBceState,
+    facts: Facts,
     const_eval_depth: usize,
     slice_ptr_roots: HashMap<String, DisjointRoot>,
     slot_slice_roots: HashMap<String, Option<DisjointRoot>>,
@@ -6908,9 +7050,17 @@ impl DisjointRoot {
     }
 }
 
+/// What `let name = init` makes known, see `FnEmitter::facts_of_let`.
+#[derive(Default)]
+struct LetFacts {
+    ranges: WuffsBceState,
+    /// `name` holds exactly the number `init` stands for, and `init` isn't about an older `name`.
+    exact: bool,
+}
+
 struct FnBceEnv<'a> {
     vars: &'a HashMap<String, Vec<LocalVar>>,
-    consts_int: &'a HashMap<String, i64>,
+    consts: &'a HashMap<String, (i128, IntTypeInfo)>,
     hir_node_types: &'a HashMap<NodeId, HirType>,
     expr_vals: &'a HashMap<NodeId, IrVal>,
     ptr_bits: u16,
@@ -6939,13 +7089,12 @@ impl<'a> FnBceEnv<'a> {
             | ValType::Str
             | ValType::Array { .. }
             | ValType::SoaTable(_) => true,
-            ValType::Ref { inner, .. } => matches!(
-                inner.as_ref(),
-                ValType::Slice { .. }
-                    | ValType::Str
-                    | ValType::Array { .. }
-                    | ValType::SoaTable(_)
-            ),
+            // Whoever is handed a `&mut &[T]` can swap in a shorter list.
+            ValType::Ref { is_mut, inner } => match inner.as_ref() {
+                ValType::Slice { .. } | ValType::Str => !is_mut,
+                ValType::Array { .. } | ValType::SoaTable(_) => true,
+                _ => false,
+            },
             ValType::Ptr { inner, .. } => matches!(inner.as_ref(), ValType::SoaTable(_)),
             _ => false,
         }
@@ -6961,7 +7110,11 @@ impl<'a> BceEnv for FnBceEnv<'a> {
     }
 
     fn const_int_val(&self, name: &str) -> Option<i128> {
-        self.consts_int.get(name).map(|&v| v as i128)
+        // A local variable with the constant's name hides it.
+        if self.vars.get(name).is_some_and(|stk| !stk.is_empty()) {
+            return None;
+        }
+        self.consts.get(name).map(|&(v, _)| v)
     }
 
     fn expr_int_type(&self, expr: &Expr) -> Option<IntTypeInfo> {
@@ -6980,13 +7133,7 @@ impl<'a> BceEnv for FnBceEnv<'a> {
                 if let Some(t) = self.var_int_type(&p.segments[0]) {
                     return Some(t);
                 }
-                if self.consts_int.contains_key(&p.segments[0]) {
-                    return Some(IntTypeInfo {
-                        signed: false,
-                        bits: self.ptr_bits,
-                    });
-                }
-                None
+                self.consts.get(&p.segments[0]).map(|&(_, ty)| ty)
             }
             ExprKind::Literal(Literal::Int { suffix, .. }) => match suffix.as_deref() {
                 Some("i8") => Some(IntTypeInfo { signed: true, bits: 8 }),
@@ -7046,7 +7193,7 @@ impl<'a> FnEmitter<'a> {
     fn extract_slice_len_name(&self, expr: &Expr) -> Option<String> {
         let env = FnBceEnv {
             vars: &self.vars,
-            consts_int: &self.mod_emit.consts_int,
+            consts: &self.mod_emit.range_consts,
             hir_node_types: &self.hir.node_types,
             expr_vals: &self.expr_vals,
             ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
@@ -7490,6 +7637,21 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn bind_var(
+        &mut self,
+        name: String,
+        ptr_reg: String,
+        ty: ValType,
+        drop_tree: Option<DropFlagTree>,
+    ) {
+        // What was known about the name was about the variable this one hides.
+        self.invalidate_proven_bounds_for_var(&name);
+        self.tensor_static_dims.remove(&name);
+        self.closure_ast_bindings.remove(&name);
+        self.bind_loop_var(name, ptr_reg, ty, drop_tree);
+    }
+
+    /// `bind_var` for a loop counter whose range is already worked out.
+    fn bind_loop_var(
         &mut self,
         name: String,
         ptr_reg: String,
@@ -8497,7 +8659,32 @@ impl<'a> FnEmitter<'a> {
                     Self::collect_direct_reassigned_or_shadowed_in_expr(e, seen, out);
                 }
             }
-            _ => {}
+            ExprKind::TensorNew { dims, args, .. } => {
+                for x in dims.iter().chain(args.iter().map(|a| &a.value)) {
+                    Self::collect_direct_reassigned_or_shadowed_in_expr(x, seen, out);
+                }
+            }
+            ExprKind::MpsNew { length, chi, args, .. } => {
+                Self::collect_direct_reassigned_or_shadowed_in_expr(length, seen, out);
+                Self::collect_direct_reassigned_or_shadowed_in_expr(chi, seen, out);
+                for a in args {
+                    Self::collect_direct_reassigned_or_shadowed_in_expr(&a.value, seen, out);
+                }
+            }
+            ExprKind::ParReduce { init, iter, body, .. } => {
+                Self::collect_direct_reassigned_or_shadowed_in_expr(init, seen, out);
+                Self::collect_direct_reassigned_or_shadowed_in_expr(iter, seen, out);
+                Self::collect_direct_reassigned_or_shadowed_in_block(body, seen, out);
+            }
+            ExprKind::Closure { body, .. } => {
+                Self::collect_direct_reassigned_or_shadowed_in_expr(body, seen, out);
+            }
+            // No `_`: a new kind of expression has to be looked at here.
+            ExprKind::Literal(_)
+            | ExprKind::Path(_)
+            | ExprKind::Unit
+            | ExprKind::QRegNew { .. }
+            | ExprKind::TensorContract { .. } => {}
         }
     }
 
@@ -8574,6 +8761,245 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    /// Methods that leave what they are called on as it was.
+    pub(crate) fn method_only_reads(method: &str) -> bool {
+        matches!(
+            method,
+            "len"
+                | "is_empty"
+                | "rows"
+                | "cols"
+                | "as_flat"
+                | "as_bytes"
+                | "bytes_packed"
+                | "bytes_200bpw"
+                | "rotate_left"
+                | "rotate_right"
+                | "rem_euclid"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "abs_diff"
+                | "count_ones"
+                | "count_zeros"
+                | "leading_zeros"
+                | "leading_ones"
+                | "trailing_zeros"
+                | "trailing_ones"
+                | "ilog"
+                | "swap_bytes"
+                | "reverse_bits"
+                | "is_power_of_two"
+                | "is_ascii"
+                | "is_ascii_digit"
+                | "is_ascii_alphabetic"
+                | "is_ascii_alphanumeric"
+                | "is_ascii_whitespace"
+                | "to_ascii_lowercase"
+                | "to_ascii_uppercase"
+                | "is_ascii_hexdigit"
+                | "is_ascii_lowercase"
+                | "is_ascii_uppercase"
+                | "is_ascii_punctuation"
+                | "is_ascii_control"
+                | "is_ascii_graphic"
+                | "eq_ignore_ascii_case"
+                | "div_euclid"
+                | "div_floor"
+                | "rem_floor"
+                | "strict_div_floor"
+                | "strict_rem_floor"
+                | "saturating_div_floor"
+                | "wrapping_div_floor"
+                | "wrapping_rem_floor"
+                | "saturating_rem_floor"
+                | "strict_div_ceil"
+                | "wrapping_div_ceil"
+                | "saturating_div_ceil"
+                | "strict_rem_ceil"
+                | "wrapping_rem_ceil"
+                | "saturating_rem_ceil"
+                | "is_zero"
+                | "is_one"
+                | "wrapping_add_signed"
+                | "saturating_add_signed"
+                | "wrapping_sub_signed"
+                | "saturating_sub_signed"
+                | "strict_add_signed"
+                | "strict_sub_signed"
+                | "wrapping_add_unsigned"
+                | "saturating_add_unsigned"
+                | "strict_add_unsigned"
+                | "wrapping_sub_unsigned"
+                | "saturating_sub_unsigned"
+                | "strict_sub_unsigned"
+                | "wrapping_div_euclid"
+                | "wrapping_rem_euclid"
+                | "strict_div_euclid"
+                | "strict_rem_euclid"
+                | "saturating_div_euclid"
+                | "saturating_rem_euclid"
+                | "strict_add"
+                | "strict_sub"
+                | "strict_mul"
+                | "strict_div"
+                | "strict_rem"
+                | "strict_shl"
+                | "strict_shr"
+                | "strict_neg"
+                | "strict_abs"
+                | "abs"
+                | "wrapping_abs"
+                | "saturating_abs"
+                | "is_positive"
+                | "is_negative"
+                | "is_even"
+                | "is_odd"
+                | "saturating_div"
+                | "powi"
+                | "min_num"
+                | "max_num"
+                | "minimum"
+                | "maximum"
+                | "lerp"
+                | "inv_lerp"
+                | "smoothstep"
+                | "smootherstep"
+                | "approx_eq"
+                | "approx_ne"
+                | "sign_nonzero"
+                | "approx_zero"
+                | "pulse"
+                | "lerp_clamped"
+                | "inv_lerp_clamped"
+                | "fade"
+                | "clamp_sym"
+                | "rcp_safe"
+                | "wrap_range"
+                | "move_towards"
+                | "ping_pong"
+                | "snap"
+                | "hypot_sq"
+                | "clamp_range"
+                | "cubic_hermite"
+                | "is_whole"
+                | "smooth_min"
+                | "smooth_max"
+                | "bias_schlick"
+                | "sq_diff"
+                | "step"
+                | "remap"
+                | "inv_sqrt"
+                | "square"
+                | "cube"
+                | "clamp_01"
+                | "saturate"
+                | "fract_pos"
+                | "wrap_01"
+                | "to_be"
+                | "to_le"
+                | "ilog2"
+                | "ilog10"
+                | "next_power_of_two"
+                | "strict_next_power_of_two"
+                | "wrapping_next_power_of_two"
+                | "prev_power_of_two"
+                | "is_multiple_of"
+                | "midpoint"
+                | "midpoint_ceil"
+                | "isqrt"
+                | "div_ceil"
+                | "next_multiple_of"
+                | "strict_next_multiple_of"
+                | "wrapping_next_multiple_of"
+                | "is_aligned_to"
+                | "align_down"
+                | "align_up"
+                | "strict_align_up"
+                | "wrapping_align_up"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "wrapping_neg"
+                | "wrapping_div"
+                | "wrapping_rem"
+                | "bit_width"
+                | "wrapping_shl"
+                | "wrapping_shr"
+                | "unbounded_shl"
+                | "unbounded_shr"
+                | "wrapping_pow"
+                | "saturating_pow"
+                | "strict_pow"
+                | "saturating_neg"
+                | "unsigned_abs"
+                | "contains"
+                | "sqrt"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "atan2"
+                | "fabs"
+                | "exp"
+                | "exp2"
+                | "log"
+                | "log2"
+                | "log10"
+                | "ln"
+                | "ln_1p"
+                | "cbrt"
+                | "trunc"
+                | "fract"
+                | "signum"
+                | "to_radians"
+                | "to_degrees"
+                | "sinh"
+                | "cosh"
+                | "asinh"
+                | "acosh"
+                | "atanh"
+                | "exp_m1"
+                | "recip"
+                | "copysign"
+                | "mul_add"
+                | "to_bits"
+                | "is_sign_positive"
+                | "is_sign_negative"
+                | "sign_bit"
+                | "is_normal"
+                | "is_subnormal"
+                | "round_ties_even"
+                | "next_up"
+                | "next_down"
+                | "total_cmp"
+                | "is_nan"
+                | "is_infinite"
+                | "is_finite"
+                | "pow"
+                | "powf"
+                | "hypot"
+                | "clamp"
+                | "tanh"
+                | "floor"
+                | "ceil"
+                | "round"
+                | "min"
+                | "max"
+                | "clone"
+                | "norm2"
+                | "max_bond_dim"
+                | "peak_bytes"
+                | "n_qubits"
+                | "truncation_error"
+                | "bond_entropy"
+                | "exp_zz"
+                | "expectation_local"
+        )
+    }
+
     fn collect_reassigned_or_shadowed_in_expr(
         expr: &Expr,
         seen: &mut HashSet<String>,
@@ -8600,241 +9026,7 @@ impl<'a> FnEmitter<'a> {
             }
             ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::FieldAccess { target, field } = &callee.kind {
-                    if !matches!(
-                        field.as_str(),
-                        "len"
-                            | "is_empty"
-                            | "rows"
-                            | "cols"
-                            | "as_flat"
-                            | "as_bytes"
-                            | "bytes_packed"
-                            | "bytes_200bpw"
-                            | "rotate_left"
-                            | "rotate_right"
-                            | "rem_euclid"
-                            | "saturating_add"
-                            | "saturating_sub"
-                            | "saturating_mul"
-                            | "abs_diff"
-                            | "count_ones"
-                            | "count_zeros"
-                            | "leading_zeros"
-                            | "leading_ones"
-                            | "trailing_zeros"
-                            | "trailing_ones"
-                            | "ilog"
-                            | "swap_bytes"
-                            | "reverse_bits"
-                            | "is_power_of_two"
-                            | "is_ascii"
-                            | "is_ascii_digit"
-                            | "is_ascii_alphabetic"
-                            | "is_ascii_alphanumeric"
-                            | "is_ascii_whitespace"
-                            | "to_ascii_lowercase"
-                            | "to_ascii_uppercase"
-                            | "is_ascii_hexdigit"
-                            | "is_ascii_lowercase"
-                            | "is_ascii_uppercase"
-                            | "is_ascii_punctuation"
-                            | "is_ascii_control"
-                            | "is_ascii_graphic"
-                            | "eq_ignore_ascii_case"
-                            | "div_euclid"
-                            | "div_floor"
-                            | "rem_floor"
-                            | "strict_div_floor"
-                            | "strict_rem_floor"
-                            | "saturating_div_floor"
-                            | "wrapping_div_floor"
-                            | "wrapping_rem_floor"
-                            | "saturating_rem_floor"
-                            | "strict_div_ceil"
-                            | "wrapping_div_ceil"
-                            | "saturating_div_ceil"
-                            | "strict_rem_ceil"
-                            | "wrapping_rem_ceil"
-                            | "saturating_rem_ceil"
-                            | "is_zero"
-                            | "is_one"
-                            | "wrapping_add_signed"
-                            | "saturating_add_signed"
-                            | "wrapping_sub_signed"
-                            | "saturating_sub_signed"
-                            | "strict_add_signed"
-                            | "strict_sub_signed"
-                            | "wrapping_add_unsigned"
-                            | "saturating_add_unsigned"
-                            | "strict_add_unsigned"
-                            | "wrapping_sub_unsigned"
-                            | "saturating_sub_unsigned"
-                            | "strict_sub_unsigned"
-                            | "wrapping_div_euclid"
-                            | "wrapping_rem_euclid"
-                            | "strict_div_euclid"
-                            | "strict_rem_euclid"
-                            | "saturating_div_euclid"
-                            | "saturating_rem_euclid"
-                            | "strict_add"
-                            | "strict_sub"
-                            | "strict_mul"
-                            | "strict_div"
-                            | "strict_rem"
-                            | "strict_shl"
-                            | "strict_shr"
-                            | "strict_neg"
-                            | "strict_abs"
-                            | "abs"
-                            | "wrapping_abs"
-                            | "saturating_abs"
-                            | "is_positive"
-                            | "is_negative"
-                            | "is_even"
-                            | "is_odd"
-                            | "saturating_div"
-                            | "powi"
-                            | "min_num"
-                            | "max_num"
-                            | "minimum"
-                            | "maximum"
-                            | "lerp"
-                            | "inv_lerp"
-                            | "smoothstep"
-                            | "smootherstep"
-                            | "approx_eq"
-                            | "approx_ne"
-                            | "sign_nonzero"
-                            | "approx_zero"
-                            | "pulse"
-                            | "lerp_clamped"
-                            | "inv_lerp_clamped"
-                            | "fade"
-                            | "clamp_sym"
-                            | "rcp_safe"
-                            | "wrap_range"
-                            | "move_towards"
-                            | "ping_pong"
-                            | "snap"
-                            | "hypot_sq"
-                            | "clamp_range"
-                            | "cubic_hermite"
-                            | "is_whole"
-                            | "smooth_min"
-                            | "smooth_max"
-                            | "bias_schlick"
-                            | "sq_diff"
-                            | "step"
-                            | "remap"
-                            | "inv_sqrt"
-                            | "square"
-                            | "cube"
-                            | "clamp_01"
-                            | "saturate"
-                            | "fract_pos"
-                            | "wrap_01"
-                            | "to_be"
-                            | "to_le"
-                            | "ilog2"
-                            | "ilog10"
-                            | "next_power_of_two"
-                            | "strict_next_power_of_two"
-                            | "wrapping_next_power_of_two"
-                            | "prev_power_of_two"
-                            | "is_multiple_of"
-                            | "midpoint"
-                            | "midpoint_ceil"
-                            | "isqrt"
-                            | "div_ceil"
-                            | "next_multiple_of"
-                            | "strict_next_multiple_of"
-                            | "wrapping_next_multiple_of"
-                            | "is_aligned_to"
-                            | "align_down"
-                            | "align_up"
-                            | "strict_align_up"
-                            | "wrapping_align_up"
-                            | "wrapping_add"
-                            | "wrapping_sub"
-                            | "wrapping_mul"
-                            | "wrapping_neg"
-                            | "wrapping_div"
-                            | "wrapping_rem"
-                            | "bit_width"
-                            | "wrapping_shl"
-                            | "wrapping_shr"
-                            | "unbounded_shl"
-                            | "unbounded_shr"
-                            | "wrapping_pow"
-                            | "saturating_pow"
-                            | "strict_pow"
-                            | "saturating_neg"
-                            | "unsigned_abs"
-                            | "contains"
-                            | "sqrt"
-                            | "sin"
-                            | "cos"
-                            | "tan"
-                            | "asin"
-                            | "acos"
-                            | "atan"
-                            | "atan2"
-                            | "fabs"
-                            | "exp"
-                            | "exp2"
-                            | "log"
-                            | "log2"
-                            | "log10"
-                            | "ln"
-                            | "ln_1p"
-                            | "cbrt"
-                            | "trunc"
-                            | "fract"
-                            | "signum"
-                            | "to_radians"
-                            | "to_degrees"
-                            | "sinh"
-                            | "cosh"
-                            | "asinh"
-                            | "acosh"
-                            | "atanh"
-                            | "exp_m1"
-                            | "recip"
-                            | "copysign"
-                            | "mul_add"
-                            | "to_bits"
-                            | "is_sign_positive"
-                            | "is_sign_negative"
-                            | "sign_bit"
-                            | "is_normal"
-                            | "is_subnormal"
-                            | "round_ties_even"
-                            | "next_up"
-                            | "next_down"
-                            | "total_cmp"
-                            | "is_nan"
-                            | "is_infinite"
-                            | "is_finite"
-                            | "pow"
-                            | "powf"
-                            | "hypot"
-                            | "clamp"
-                            | "tanh"
-                            | "floor"
-                            | "ceil"
-                            | "round"
-                            | "min"
-                            | "max"
-                            | "clone"
-                            | "norm2"
-                            | "max_bond_dim"
-                            | "peak_bytes"
-                            | "n_qubits"
-                            | "truncation_error"
-                            | "bond_entropy"
-                            | "exp_zz"
-                            | "expectation_local"
-                    ) {
+                    if !Self::method_only_reads(field) {
                         if let Some(root) = Self::extract_root_ident_expr(target) {
                             out.insert(root);
                         }
@@ -8963,12 +9155,12 @@ impl<'a> FnEmitter<'a> {
         let t0 = std::time::Instant::now();
         let env = FnBceEnv {
             vars: &self.vars,
-            consts_int: &self.mod_emit.consts_int,
+            consts: &self.mod_emit.range_consts,
             hir_node_types: &self.hir.node_types,
             expr_vals: &self.expr_vals,
             ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
         };
-        self.wuffs_bce.record_requires(cond, &env);
+        self.facts.wuffs_bce.record_requires(cond, &env);
         self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
     }
 
@@ -8976,12 +9168,12 @@ impl<'a> FnEmitter<'a> {
         let t0 = std::time::Instant::now();
         let env = FnBceEnv {
             vars: &self.vars,
-            consts_int: &self.mod_emit.consts_int,
+            consts: &self.mod_emit.range_consts,
             hir_node_types: &self.hir.node_types,
             expr_vals: &self.expr_vals,
             ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
         };
-        self.wuffs_bce.record_cond(cond, &env);
+        self.facts.wuffs_bce.record_cond(cond, &env);
         self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
     }
 
@@ -8989,12 +9181,12 @@ impl<'a> FnEmitter<'a> {
         let t0 = std::time::Instant::now();
         let env = FnBceEnv {
             vars: &self.vars,
-            consts_int: &self.mod_emit.consts_int,
+            consts: &self.mod_emit.range_consts,
             hir_node_types: &self.hir.node_types,
             expr_vals: &self.expr_vals,
             ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
         };
-        self.wuffs_bce.record_negated_cond(cond, &env);
+        self.facts.wuffs_bce.record_negated_cond(cond, &env);
         self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
     }
 
@@ -9002,12 +9194,12 @@ impl<'a> FnEmitter<'a> {
         let t0 = std::time::Instant::now();
         let env = FnBceEnv {
             vars: &self.vars,
-            consts_int: &self.mod_emit.consts_int,
+            consts: &self.mod_emit.range_consts,
             hir_node_types: &self.hir.node_types,
             expr_vals: &self.expr_vals,
             ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
         };
-        let ok = self.wuffs_bce.prove_slice_window(slice_name, idx_expr, width, &env);
+        let ok = self.facts.wuffs_bce.prove_slice_window(slice_name, idx_expr, width, &env);
         self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
         ok
     }
@@ -9016,12 +9208,12 @@ impl<'a> FnEmitter<'a> {
         let t0 = std::time::Instant::now();
         let env = FnBceEnv {
             vars: &self.vars,
-            consts_int: &self.mod_emit.consts_int,
+            consts: &self.mod_emit.range_consts,
             hir_node_types: &self.hir.node_types,
             expr_vals: &self.expr_vals,
             ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
         };
-        let ok = self.wuffs_bce.prove_const_window(idx_expr, width, const_len, &env);
+        let ok = self.facts.wuffs_bce.prove_const_window(idx_expr, width, const_len, &env);
         self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
         ok
     }
@@ -9046,69 +9238,119 @@ impl<'a> FnEmitter<'a> {
         false
     }
 
-    fn invalidate_proven_bounds_for_var(&mut self, name: &str) {
-        self.wuffs_bce.invalidate_var(name);
-        self.proven_upper_bounds.remove(name);
-        self.proven_inbounds_slices.remove(name);
-        self.proven_plus1_slices.remove(name);
-        for set in self.proven_upper_bounds.values_mut() {
-            set.remove(name);
-        }
-        for set in self.proven_inbounds_slices.values_mut() {
-            set.remove(name);
-        }
-        for set in self.proven_plus1_slices.values_mut() {
-            set.remove(name);
-        }
-        self.proven_min_slice_lens.remove(name);
-        self.proven_const_u64.remove(name);
-        self.proven_var_const_lt.remove(name);
-        self.proven_sub_const.remove(name);
-        self.proven_sub_const.retain(|_, (b, _)| b != name);
-        self.proven_var_window.remove(name);
-        self.proven_var_window.retain(|_, (_, b, _)| b != name);
-        self.proven_len_sum_ge.retain(|(b, l, sl)| b != name && l != name && sl != name);
-        self.proven_var_lt.remove(name);
-        self.proven_var_lt.retain(|_, upper| upper != name);
-        self.proven_mul_vars.remove(name);
-        self.proven_mul_vars.retain(|_, (a, b)| a != name && b != name);
-        self.proven_var_interior.remove(name);
-        self.proven_var_interior.retain(|_, upper| upper != name);
-        self.proven_mul3_vars.remove(name);
-        self.proven_mul3_vars.retain(|_, (a, b, c)| a != name && b != name && c != name);
-        self.proven_3d_idx.remove(name);
-        self.proven_3d_idx.retain(|_, (z, y, x, sz, sy, sx)| {
-            z != name && y != name && x != name && sz != name && sy != name && sx != name
-        });
-    }
-
-    fn intersect_bound_maps(
-        a: &HashMap<String, HashSet<String>>,
-        b: &HashMap<String, HashSet<String>>,
-    ) -> HashMap<String, HashSet<String>> {
-        let mut out = HashMap::new();
-        for (k, sa) in a {
-            if let Some(sb) = b.get(k) {
-                let inter: HashSet<String> = sa.intersection(sb).cloned().collect();
-                if !inter.is_empty() {
-                    out.insert(k.clone(), inter);
+    /// The range facts after `let name: ty = init`, worked out before `name` is bound.
+    fn facts_of_let(&mut self, name: &str, ty: &ValType, init: &Expr) -> LetFacts {
+        let t0 = std::time::Instant::now();
+        let env = self.bce_env();
+        let int_ty = FnBceEnv::val_ty_int(ty);
+        let mut ranges = self.facts.wuffs_bce.clone();
+        ranges.record_let(name, int_ty, init, &env);
+        let exact = !wuffs_bce::expr_mentions(init, name)
+            && int_ty.is_none_or(|t| self.facts.wuffs_bce.stored_exactly(init, t, &env))
+            && match &init.kind {
+                ExprKind::Alloc { size, .. } => self.facts.wuffs_bce.is_list_len(size, &env),
+                // `Table::new(n)`
+                ExprKind::Call { args, .. } => {
+                    args.first().is_none_or(|a| self.facts.wuffs_bce.is_list_len(&a.value, &env))
                 }
-            }
-        }
-        out
+                _ => true,
+            };
+        self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
+        LetFacts { ranges, exact }
     }
 
-    fn intersect_eq_maps<V: Clone + PartialEq>(
-        a: &HashMap<String, V>,
-        b: &HashMap<String, V>,
-    ) -> HashMap<String, V> {
-        let mut out = HashMap::new();
-        for (k, va) in a {
-            if b.get(k) == Some(va) {
-                out.insert(k.clone(), va.clone());
-            }
+    fn bce_env(&self) -> FnBceEnv<'_> {
+        FnBceEnv {
+            vars: &self.vars,
+            consts: &self.mod_emit.range_consts,
+            hir_node_types: &self.hir.node_types,
+            expr_vals: &self.expr_vals,
+            ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
         }
-        out
+    }
+
+    /// The tables below don't know which variables can change behind their names, so whatever was
+    /// just written down about one goes again.
+    fn drop_aliased_facts(&mut self) {
+        let names = self.facts.wuffs_bce.aliased().clone();
+        for name in names.iter() {
+            self.invalidate_proven_bounds_for_var(name);
+        }
+    }
+
+    /// Can a call keep a `&mut` it was given: in its answer, or somewhere another argument reaches?
+    fn call_keeps_borrow(&mut self, call: &Expr) -> bool {
+        let ExprKind::Call { callee, args, .. } = &call.kind else {
+            return true;
+        };
+        let holds = |fe: &mut Self, ty: Option<ValType>| {
+            ty.is_none_or(|t| fe.holds_mut_borrow(&t, &mut HashSet::new()))
+        };
+        let receiver = match &callee.kind {
+            // `h.put(&mut x)`: `h` is one of the arguments.
+            ExprKind::FieldAccess { target, .. } => Some(target.as_ref()),
+            // A closure can put it where one of the things it captured points.
+            ExprKind::Path(_) => match self.resolve_hir_node_ty(callee.id) {
+                Some(ValType::Closure { .. }) => return true,
+                _ => None,
+            },
+            _ => return true,
+        };
+        let answer = self.resolve_hir_node_ty(call.id);
+        if holds(self, answer) {
+            return true;
+        }
+        receiver.into_iter().chain(args.iter().map(|a| &a.value)).any(|a| match self.resolve_hir_node_ty(a.id) {
+            Some(ValType::Ref { is_mut: true, inner }) => holds(self, Some(*inner)),
+            Some(ValType::Slice { is_mut: true, elem }) => holds(self, Some(*elem)),
+            other => holds(self, other),
+        })
+    }
+
+    fn holds_mut_borrow(&self, ty: &ValType, seen: &mut HashSet<String>) -> bool {
+        let tctx = &self.mod_emit.tctx;
+        match ty {
+            ValType::Ref { is_mut: true, .. } | ValType::Ptr { .. } | ValType::Closure { .. } => true,
+            ValType::Ref { inner: t, .. }
+            | ValType::Slice { elem: t, .. }
+            | ValType::Array { elem: t, .. } => self.holds_mut_borrow(t, seen),
+            ValType::Tuple(ts) => ts.iter().any(|t| self.holds_mut_borrow(t, seen)),
+            ValType::Struct(name) => {
+                seen.insert(name.clone())
+                    && tctx.structs.get(name).is_none_or(|st| {
+                        st.fields.iter().any(|(_, t)| self.holds_mut_borrow(t, seen))
+                    })
+            }
+            ValType::Enum(name) => {
+                seen.insert(name.clone())
+                    && tctx.enums.get(name).is_none_or(|en| {
+                        en.variants.iter().any(|(_, ts)| ts.iter().any(|t| self.holds_mut_borrow(t, seen)))
+                    })
+            }
+            ValType::SoaTable(name) => {
+                seen.insert(name.clone())
+                    && tctx.soa_tables.get(name).is_none_or(|st| {
+                        st.fields.iter().any(|(_, t, _)| self.holds_mut_borrow(t, seen))
+                    })
+            }
+            ValType::Tensor { elem: t, .. } | ValType::Mps { elem: t } => self.holds_mut_borrow(t, seen),
+            // No `_`: a new kind of value has to be looked at here.
+            ValType::Void
+            | ValType::Bool
+            | ValType::Int(_)
+            | ValType::UInt(_)
+            | ValType::Float(_)
+            | ValType::Bit1
+            | ValType::Trit2
+            | ValType::Char
+            | ValType::Str
+            | ValType::QReg(_)
+            | ValType::QBit => false,
+        }
+    }
+
+    fn invalidate_proven_bounds_for_var(&mut self, name: &str) {
+        self.facts.forget(name);
     }
 
     fn extract_root_ident_expr(mut expr: &Expr) -> Option<String> {
@@ -9125,6 +9367,22 @@ impl<'a> FnEmitter<'a> {
                 _ => return None,
             }
         }
+    }
+
+    /// Does this comparison see the numbers the maths does? See `WuffsBceState::same_math`.
+    fn compares_same_math(&self, cond: &Expr) -> bool {
+        match &cond.kind {
+            ExprKind::Binary { op, lhs, rhs } => {
+                self.facts.wuffs_bce.same_math(*op, lhs, rhs, &self.bce_env())
+            }
+            _ => true,
+        }
+    }
+
+    /// `x % n` is only below `n`, and `i < n` only leaves out what is past `n`, if `n` can't be
+    /// below zero.
+    fn is_uint_var(&self, name: &str) -> bool {
+        self.lookup_var(name).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
     }
 
     fn record_proven_upper_bounds_from_negated_cond(&mut self, cond: &Expr) {
@@ -9169,6 +9427,9 @@ impl<'a> FnEmitter<'a> {
                 }
             }
         }
+        if !self.compares_same_math(cond) {
+            return;
+        }
         match &cond.kind {
             ExprKind::Binary {
                 op: BinOp::Lt,
@@ -9182,15 +9443,17 @@ impl<'a> FnEmitter<'a> {
                             if sp.segments.len() == 1 && self.is_slice_len_receiver(&sp.segments[0]) {
                                 let sname = sp.segments[0].clone();
                                 match &rhs.kind {
-                                    ExprKind::Path(bp) if bp.segments.len() == 1 => {
-                                        self.proven_upper_bounds
+                                    ExprKind::Path(bp)
+                                        if bp.segments.len() == 1 && self.is_uint_var(&bp.segments[0]) =>
+                                    {
+                                        self.facts.proven_upper_bounds
                                             .entry(bp.segments[0].clone())
                                             .or_default()
                                             .insert(sname);
                                     }
                                     ExprKind::Literal(Literal::Int { value, .. }) if *value > 0 => {
                                         let v = *value as u64;
-                                        let entry = self.proven_min_slice_lens.entry(sname).or_insert(0);
+                                        let entry = self.facts.proven_min_slice_lens.entry(sname).or_insert(0);
                                         if v > *entry {
                                             *entry = v;
                                         }
@@ -9214,15 +9477,17 @@ impl<'a> FnEmitter<'a> {
                             if sp.segments.len() == 1 && self.is_slice_len_receiver(&sp.segments[0]) {
                                 let sname = sp.segments[0].clone();
                                 match &lhs.kind {
-                                    ExprKind::Path(bp) if bp.segments.len() == 1 => {
-                                        self.proven_upper_bounds
+                                    ExprKind::Path(bp)
+                                        if bp.segments.len() == 1 && self.is_uint_var(&bp.segments[0]) =>
+                                    {
+                                        self.facts.proven_upper_bounds
                                             .entry(bp.segments[0].clone())
                                             .or_default()
                                             .insert(sname);
                                     }
                                     ExprKind::Literal(Literal::Int { value, .. }) if *value > 0 => {
                                         let v = *value as u64;
-                                        let entry = self.proven_min_slice_lens.entry(sname).or_insert(0);
+                                        let entry = self.facts.proven_min_slice_lens.entry(sname).or_insert(0);
                                         if v > *entry {
                                             *entry = v;
                                         }
@@ -9280,24 +9545,28 @@ impl<'a> FnEmitter<'a> {
                 WuffsBceState::collect_expr_mutated_vars_no_index(lhs, &mut mut_all);
                 WuffsBceState::collect_expr_mutated_vars_no_index(rhs, &mut mut_all);
                 if v1 == v2
+                    && self.compares_same_math(lhs)
+                    && self.compares_same_math(rhs)
                     && !mut_all.contains(&v1)
                     && !mut_all.contains(&b)
                     && self.lookup_var(&v1).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                 {
-                    self.proven_var_lt.insert(v1.clone(), b.clone());
-                    self.proven_var_interior.insert(v1, b);
+                    self.facts.proven_var_lt.entry(v1.clone()).or_default().insert(b.clone());
+                    self.facts.proven_var_interior.entry(v1).or_default().insert(b);
                 }
             } else if let (Some(v1), Some((v2, b))) = (check_gt0(rhs), check_plus1_lt(lhs)) {
                 let mut mut_all = HashSet::new();
                 WuffsBceState::collect_expr_mutated_vars_no_index(lhs, &mut mut_all);
                 WuffsBceState::collect_expr_mutated_vars_no_index(rhs, &mut mut_all);
                 if v1 == v2
+                    && self.compares_same_math(lhs)
+                    && self.compares_same_math(rhs)
                     && !mut_all.contains(&v1)
                     && !mut_all.contains(&b)
                     && self.lookup_var(&v1).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                 {
-                    self.proven_var_lt.insert(v1.clone(), b.clone());
-                    self.proven_var_interior.insert(v1, b);
+                    self.facts.proven_var_lt.entry(v1.clone()).or_default().insert(b.clone());
+                    self.facts.proven_var_interior.entry(v1).or_default().insert(b);
                 }
             }
         }
@@ -9340,6 +9609,9 @@ impl<'a> FnEmitter<'a> {
                 }
             }
         }
+        if !self.compares_same_math(cond) {
+            return;
+        }
         match &cond.kind {
             ExprKind::Binary {
                 op: op @ (BinOp::Lt | BinOp::Gt),
@@ -9370,7 +9642,7 @@ impl<'a> FnEmitter<'a> {
                         };
                         if let (Some(vn), Some(kv)) = (v_opt, k_opt) {
                             if self.lookup_var(vn).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_))) {
-                                self.proven_var_window.insert(vn.clone(), (0, bp.segments[0].clone(), kv));
+                                self.facts.proven_var_window.insert(vn.clone(), (0, bp.segments[0].clone(), kv));
                             }
                         }
                     }
@@ -9381,19 +9653,11 @@ impl<'a> FnEmitter<'a> {
                     {
                         let iv = &ip.segments[0];
                         match &bound_expr.kind {
-                            ExprKind::Literal(Literal::Int { value, .. }) => {
-                                if let Ok(v64) = u64::try_from(*value) {
-                                    self.proven_var_const_lt.insert(iv.clone(), v64);
-                                }
-                            }
                             ExprKind::Path(np) if np.segments.len() == 1 => {
                                 let nv = &np.segments[0];
-                                self.proven_var_lt.insert(iv.clone(), nv.clone());
-                                if let Some(&c) = self.proven_const_u64.get(nv) {
-                                    self.proven_var_const_lt.insert(iv.clone(), c);
-                                }
-                                if let Some(slices) = self.proven_upper_bounds.get(nv).cloned() {
-                                    let entry = self.proven_inbounds_slices.entry(iv.clone()).or_default();
+                                self.facts.proven_var_lt.entry(iv.clone()).or_default().insert(nv.clone());
+                                if let Some(slices) = self.facts.proven_upper_bounds.get(nv).cloned() {
+                                    let entry = self.facts.proven_inbounds_slices.entry(iv.clone()).or_default();
                                     for sl in slices {
                                         entry.insert(sl);
                                     }
@@ -9402,7 +9666,7 @@ impl<'a> FnEmitter<'a> {
                             ExprKind::FieldAccess { target: sl_e, field } if field == "len" => {
                                 if let ExprKind::Path(sp) = &sl_e.kind {
                                     if sp.segments.len() == 1 && self.is_slice_len_receiver(&sp.segments[0]) {
-                                        self.proven_inbounds_slices
+                                        self.facts.proven_inbounds_slices
                                             .entry(iv.clone())
                                             .or_default()
                                             .insert(sp.segments[0].clone());
@@ -9438,7 +9702,7 @@ impl<'a> FnEmitter<'a> {
                         if let (Some(bound), Some(slice)) =
                             (extract_uint_var(lhs), self.extract_slice_len_name(rhs))
                         {
-                            self.proven_upper_bounds
+                            self.facts.proven_upper_bounds
                                 .entry(bound)
                                 .or_default()
                                 .insert(slice);
@@ -9448,8 +9712,8 @@ impl<'a> FnEmitter<'a> {
                         ) = (&lhs.kind, self.extract_slice_len_name(rhs))
                         {
                             if let (Some(b), Some(l)) = (extract_uint_var(al), extract_uint_var(ar)) {
-                                self.proven_len_sum_ge.insert((b.clone(), l.clone(), slice.clone()));
-                                self.proven_len_sum_ge.insert((l, b, slice));
+                                self.facts.proven_len_sum_ge.insert((b.clone(), l.clone(), slice.clone()));
+                                self.facts.proven_len_sum_ge.insert((l, b, slice));
                             }
                         }
                     }
@@ -9457,7 +9721,7 @@ impl<'a> FnEmitter<'a> {
                         if let (Some(slice), Some(bound)) =
                             (self.extract_slice_len_name(lhs), extract_uint_var(rhs))
                         {
-                            self.proven_upper_bounds
+                            self.facts.proven_upper_bounds
                                 .entry(bound)
                                 .or_default()
                                 .insert(slice);
@@ -9467,14 +9731,14 @@ impl<'a> FnEmitter<'a> {
                         if let (Some(bound), Some(slice)) =
                             (extract_uint_var(lhs), self.extract_slice_len_name(rhs))
                         {
-                            self.proven_upper_bounds
+                            self.facts.proven_upper_bounds
                                 .entry(bound)
                                 .or_default()
                                 .insert(slice);
                         } else if let (Some(slice), Some(bound)) =
                             (self.extract_slice_len_name(lhs), extract_uint_var(rhs))
                         {
-                            self.proven_upper_bounds
+                            self.facts.proven_upper_bounds
                                 .entry(bound)
                                 .or_default()
                                 .insert(slice);
@@ -9501,7 +9765,7 @@ impl<'a> FnEmitter<'a> {
                 op: op @ (BinOp::Eq | BinOp::Ge | BinOp::Le),
                 lhs,
                 rhs,
-            } => {
+            } if self.compares_same_math(cond) => {
                 let extract_const_u64 = |e: &Expr| -> Option<u64> {
                     if let ExprKind::Literal(Literal::Int { value, .. }) = &e.kind {
                         u64::try_from(*value).ok()
@@ -9520,7 +9784,7 @@ impl<'a> FnEmitter<'a> {
                 };
                 if let Some((sl, min_len)) = pair {
                     if !self.fn_reassigned_vars.contains(&sl) {
-                        let entry = self.proven_min_slice_lens.entry(sl).or_insert(0);
+                        let entry = self.facts.proven_min_slice_lens.entry(sl).or_insert(0);
                         if min_len > *entry {
                             *entry = min_len;
                         }
@@ -9588,12 +9852,25 @@ impl<'a> FnEmitter<'a> {
         }
         for name in popped_shadowed {
             self.invalidate_proven_bounds_for_var(&name);
+            self.tensor_static_dims.remove(&name);
+            self.closure_ast_bindings.remove(&name);
         }
 
         Ok(res)
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) -> Result<(), CodegenError> {
+        // The loop is told where to start and end before its first round.
+        let held = match stmt {
+            Stmt::For { iter, .. } | Stmt::ParFor { iter, .. } => self.hold_changed_by(iter),
+            _ => None,
+        };
+        let done = self.emit_stmt_held(stmt);
+        self.settle(held);
+        done
+    }
+
+    fn emit_stmt_held(&mut self, stmt: &Stmt) -> Result<(), CodegenError> {
         match stmt {
             Stmt::Tail(ts) => {
                 let _ = self.emit_tail_stmt(ts, None, false)?;
@@ -9869,15 +10146,7 @@ impl<'a> FnEmitter<'a> {
                 for mv in &body_mutated {
                     self.invalidate_proven_bounds_for_var(mv);
                 }
-                let after_loop_upper = self.proven_upper_bounds.clone();
-                let after_loop_inb = self.proven_inbounds_slices.clone();
-                let after_loop_vlt = self.proven_var_lt.clone();
-                let after_loop_vint = self.proven_var_interior.clone();
-                let after_loop_vwin = self.proven_var_window.clone();
-                let after_loop_vconst_lt = self.proven_var_const_lt.clone();
-                let after_loop_3d = self.proven_3d_idx.clone();
-                let after_loop_p1 = self.proven_plus1_slices.clone();
-                let after_loop_wuffs = self.wuffs_bce.clone();
+                let after_loop = self.facts.clone();
                 let idx_alloca = self.alloc_stack(&ValType::UInt(64), "for_idx");
                 self.emit_line(format!("store i64 0, ptr {idx_alloca}"));
                 let elem_ir = self.mod_emit.tctx.ir_mem_ty(&elem_ty);
@@ -9942,15 +10211,7 @@ impl<'a> FnEmitter<'a> {
                 self.emit_line(format!("store i64 {nxt}, ptr {idx_alloca}"));
                 self.emit_line(format!("br label %{cond_bb}"));
                 self.start_bb(&after_bb);
-                self.proven_upper_bounds = after_loop_upper;
-                self.proven_inbounds_slices = after_loop_inb;
-                self.proven_var_lt = after_loop_vlt;
-                self.proven_var_interior = after_loop_vint;
-                self.proven_var_window = after_loop_vwin;
-                self.proven_var_const_lt = after_loop_vconst_lt;
-                self.proven_3d_idx = after_loop_3d;
-                self.proven_plus1_slices = after_loop_p1;
-                self.wuffs_bce = after_loop_wuffs;
+                self.facts = after_loop;
                 self.drain_statement_temps(iter_temp_mark);
                 return Ok(());
             }
@@ -10024,15 +10285,7 @@ impl<'a> FnEmitter<'a> {
         for mv in &body_mutated {
             self.invalidate_proven_bounds_for_var(mv);
         }
-        let after_loop_upper = self.proven_upper_bounds.clone();
-        let after_loop_inb = self.proven_inbounds_slices.clone();
-        let after_loop_vlt = self.proven_var_lt.clone();
-        let after_loop_vint = self.proven_var_interior.clone();
-        let after_loop_vwin = self.proven_var_window.clone();
-        let after_loop_vconst_lt = self.proven_var_const_lt.clone();
-        let after_loop_3d = self.proven_3d_idx.clone();
-        let after_loop_p1 = self.proven_plus1_slices.clone();
-        let after_loop_wuffs = self.wuffs_bce.clone();
+        let after_loop = self.facts.clone();
 
         let loop_ir = self.mod_emit.tctx.ir_ty(&loop_ty);
         let is_unsigned = matches!(loop_ty, ValType::UInt(_));
@@ -10084,12 +10337,12 @@ impl<'a> FnEmitter<'a> {
             let t0 = std::time::Instant::now();
             let env = FnBceEnv {
                 vars: &self.vars,
-                consts_int: &self.mod_emit.consts_int,
+                consts: &self.mod_emit.range_consts,
                 hir_node_types: &self.hir.node_types,
                 expr_vals: &self.expr_vals,
                 ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
             };
-            self.wuffs_bce.record_for_loop(
+            self.facts.wuffs_bce.record_for_loop(
                 var,
                 start_expr,
                 end_expr,
@@ -10106,20 +10359,11 @@ impl<'a> FnEmitter<'a> {
                 ExprKind::Literal(Literal::Int { .. })
             );
         if !inclusive && is_unsigned && start_non_negative && !body_mutated.contains(var) {
-            if let ExprKind::Literal(Literal::Int { value: ev, .. }) = &end_expr.kind {
-                if *ev > 0 {
-                    if let Ok(ev64) = u64::try_from(*ev) {
-                        self.proven_var_const_lt.insert(var.to_string(), ev64);
-                    }
-                }
-            } else if let ExprKind::Path(hp) = &end_expr.kind {
+            if let ExprKind::Path(hp) = &end_expr.kind {
                 if hp.segments.len() == 1 && !body_mutated.contains(&hp.segments[0]) {
-                    self.proven_var_lt.insert(var.to_string(), hp.segments[0].clone());
-                    if let Some(&c) = self.proven_const_u64.get(&hp.segments[0]) {
-                        self.proven_var_const_lt.insert(var.to_string(), c);
-                    }
-                    if let Some(slices) = self.proven_upper_bounds.get(&hp.segments[0]).cloned() {
-                        let entry = self
+                    self.facts.proven_var_lt.entry(var.to_string()).or_default().insert(hp.segments[0].clone());
+                    if let Some(slices) = self.facts.proven_upper_bounds.get(&hp.segments[0]).cloned() {
+                        let entry = self.facts
                             .proven_inbounds_slices
                             .entry(var.to_string())
                             .or_default();
@@ -10129,14 +10373,14 @@ impl<'a> FnEmitter<'a> {
                             }
                         }
                     }
-                    if let Some((base_b, margin_hi)) = self.proven_sub_const.get(&hp.segments[0]).cloned() {
+                    if let Some((base_b, margin_hi)) = self.facts.proven_sub_const.get(&hp.segments[0]).cloned() {
                         if !body_mutated.contains(&base_b) {
                             let min_lo = match &start_expr.kind {
                                 ExprKind::Literal(Literal::Int { value: sv, .. }) => *sv as u64,
                                 _ => 0,
                             };
-                            self.proven_var_lt.insert(var.to_string(), base_b.clone());
-                            self.proven_var_window.insert(var.to_string(), (min_lo, base_b, margin_hi));
+                            self.facts.proven_var_lt.entry(var.to_string()).or_default().insert(base_b.clone());
+                            self.facts.proven_var_window.insert(var.to_string(), (min_lo, base_b, margin_hi));
                         }
                     }
                 }
@@ -10147,8 +10391,8 @@ impl<'a> FnEmitter<'a> {
                     if let ExprKind::Path(hp) = &lhs.kind {
                         if hp.segments.len() == 1 && !body_mutated.contains(&hp.segments[0]) {
                             let bname = hp.segments[0].clone();
-                            self.proven_var_lt.insert(var.to_string(), bname.clone());
-                            self.proven_var_interior.insert(var.to_string(), bname);
+                            self.facts.proven_var_lt.entry(var.to_string()).or_default().insert(bname.clone());
+                            self.facts.proven_var_interior.entry(var.to_string()).or_default().insert(bname);
                         }
                     }
                 }
@@ -10156,15 +10400,15 @@ impl<'a> FnEmitter<'a> {
                     if hp.segments.len() == 1 && !body_mutated.contains(&hp.segments[0]) && *rv > 0 {
                         let bname = &hp.segments[0];
                         let k = *rv as u64;
-                        let non_underflow = self.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
-                            || self.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
+                        let non_underflow = self.facts.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
+                            || self.facts.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
                         if non_underflow {
                             let min_lo = match &start_expr.kind {
                                 ExprKind::Literal(Literal::Int { value: sv, .. }) => *sv as u64,
                                 _ => 0,
                             };
-                            self.proven_var_lt.insert(var.to_string(), bname.clone());
-                            self.proven_var_window.insert(var.to_string(), (min_lo, bname.clone(), k));
+                            self.facts.proven_var_lt.entry(var.to_string()).or_default().insert(bname.clone());
+                            self.facts.proven_var_window.insert(var.to_string(), (min_lo, bname.clone(), k));
                         }
                     }
                 }
@@ -10175,7 +10419,7 @@ impl<'a> FnEmitter<'a> {
                             && !body_mutated.contains(&sp.segments[0])
                             && self.is_slice_len_receiver(&sp.segments[0])
                         {
-                            self.proven_inbounds_slices
+                            self.facts.proven_inbounds_slices
                                 .entry(var.to_string())
                                 .or_default()
                                 .insert(sp.segments[0].clone());
@@ -10184,6 +10428,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
         }
+        self.drop_aliased_facts();
         let range_enum_alloca = pair_var.map(|pv| {
             let ea = self.alloc_stack(&ValType::Int(64), pv);
             let cur_i64 = self.coerce(IrVal { reg: cur.clone(), ty: loop_ty.clone() }, &ValType::Int(64));
@@ -10196,10 +10441,10 @@ impl<'a> FnEmitter<'a> {
         if let (Some(pv), Some(ea)) = (pair_var, range_enum_alloca) {
             self.bind_var(pv.to_string(), ea, ValType::Int(64), None);
         }
-        self.bind_var(var.to_string(), idx_alloca.clone(), loop_ty.clone(), None);
+        self.bind_loop_var(var.to_string(), idx_alloca.clone(), loop_ty.clone(), None);
         let _ = self.emit_block(body, None)?;
-        self.proven_inbounds_slices.remove(var);
-        self.proven_plus1_slices.remove(var);
+        self.facts.proven_inbounds_slices.remove(var);
+        self.facts.proven_plus1_slices.remove(var);
         if let Some(stk) = self.vars.get_mut(var) {
             stk.pop();
         }
@@ -10348,15 +10593,7 @@ impl<'a> FnEmitter<'a> {
         }
 
         self.start_bb(&after_bb);
-        self.proven_upper_bounds = after_loop_upper;
-        self.proven_inbounds_slices = after_loop_inb;
-        self.proven_var_lt = after_loop_vlt;
-        self.proven_var_interior = after_loop_vint;
-        self.proven_var_window = after_loop_vwin;
-        self.proven_var_const_lt = after_loop_vconst_lt;
-        self.proven_3d_idx = after_loop_3d;
-        self.proven_plus1_slices = after_loop_p1;
-        self.wuffs_bce = after_loop_wuffs;
+        self.facts = after_loop;
         if !qlicm_hoisted.is_empty() {
             for cid in &qlicm_hoisted {
                 self.hoisted_wv_calls.remove(cid);
@@ -10914,30 +11151,27 @@ impl<'a> FnEmitter<'a> {
         let mut seen_w = HashSet::new();
         Self::collect_direct_reassigned_or_shadowed_in_expr(cond_expr, &mut seen_w, &mut loop_mutated);
         Self::collect_direct_reassigned_or_shadowed_in_block(body, &mut seen_w, &mut loop_mutated);
+        WuffsBceState::collect_expr_mutated_vars_no_index(cond_expr, &mut loop_mutated);
+        WuffsBceState::collect_block_mutated_vars_no_index(body, &mut loop_mutated);
         let (while_header_wuffs, after_loop_wuffs) = {
             let t0 = std::time::Instant::now();
             let env = FnBceEnv {
                 vars: &self.vars,
-                consts_int: &self.mod_emit.consts_int,
+                consts: &self.mod_emit.range_consts,
                 hir_node_types: &self.hir.node_types,
                 expr_vals: &self.expr_vals,
                 ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
             };
-            let res = self.wuffs_bce.prepare_while_loop(cond_expr, body, &loop_mutated, &env);
+            let res = self.facts.wuffs_bce.prepare_while_loop(cond_expr, body, &loop_mutated, &env);
             self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
             res
         };
         for mv in &loop_mutated {
             self.invalidate_proven_bounds_for_var(mv);
         }
-        self.wuffs_bce = while_header_wuffs;
-        let after_loop_upper = self.proven_upper_bounds.clone();
-        let after_loop_inb = self.proven_inbounds_slices.clone();
-        let after_loop_p1 = self.proven_plus1_slices.clone();
-        let after_loop_vlt = self.proven_var_lt.clone();
-        let after_loop_vint = self.proven_var_interior.clone();
-        let after_loop_vwin = self.proven_var_window.clone();
-        let after_loop_vconst_lt = self.proven_var_const_lt.clone();
+        self.facts.wuffs_bce = while_header_wuffs;
+        let mut after_loop = self.facts.clone();
+        after_loop.wuffs_bce = after_loop_wuffs;
 
         let cond_bb = self.next_bb("while_cond");
         let body_bb = self.next_bb("while_body");
@@ -10988,6 +11222,7 @@ impl<'a> FnEmitter<'a> {
         let cont_target = step_bb.as_deref().unwrap_or(&cond_bb).to_string();
         self.start_bb(&body_bb);
         self.record_proven_upper_bounds_from_cond(cond_expr);
+        self.drop_aliased_facts();
         self.wuffs_record_cond(cond_expr);
         self.scopes.push(CodegenScope::Loop {
             continue_bb: cont_target.clone(),
@@ -11009,14 +11244,7 @@ impl<'a> FnEmitter<'a> {
         }
 
         self.start_bb(&after_bb);
-        self.proven_upper_bounds = after_loop_upper;
-        self.proven_inbounds_slices = after_loop_inb;
-        self.proven_plus1_slices = after_loop_p1;
-        self.proven_var_lt = after_loop_vlt;
-        self.proven_var_interior = after_loop_vint;
-        self.proven_var_window = after_loop_vwin;
-        self.proven_var_const_lt = after_loop_vconst_lt;
-        self.wuffs_bce = after_loop_wuffs;
+        self.facts = after_loop;
         if let Some((rid, _)) = hoisted_r_ptr {
             self.hoisted_region_ptrs.remove(&rid);
             let h_stop = self.scopes.len() - 1;
@@ -11057,26 +11285,21 @@ impl<'a> FnEmitter<'a> {
                 if !Self::type_may_borrow_temp(&target_ty) && !self.bb_terminated {
                     self.drain_statement_temps(temp_mark);
                 }
+                let held = self.hold_changed_by(init);
+                // Before the new name exists, because `init` is about the names before it.
+                let let_facts = match &pattern.kind {
+                    PatternKind::Path(p) if p.segments.len() == 1 => {
+                        Some(self.facts_of_let(&p.segments[0], &target_ty, init))
+                    }
+                    _ => None,
+                };
                 self.bind_pattern_val(pattern, val)?;
                 if let PatternKind::Path(p) = &pattern.kind {
                     if p.segments.len() == 1 {
                         let sname = &p.segments[0];
-                        let wuffs_next = {
-                            let t0 = std::time::Instant::now();
-                            let mut next = self.wuffs_bce.clone();
-                            let env = FnBceEnv {
-                                vars: &self.vars,
-                                consts_int: &self.mod_emit.consts_int,
-                                hir_node_types: &self.hir.node_types,
-                                expr_vals: &self.expr_vals,
-                                ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
-                            };
-                            next.record_let(sname, init, &env);
-                            self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
-                            next
-                        };
+                        let LetFacts { ranges, exact } = let_facts.unwrap_or_default();
                         self.invalidate_proven_bounds_for_var(sname);
-                        self.wuffs_bce = wuffs_next;
+                        self.facts.wuffs_bce = ranges;
                         if matches!(init.kind, ExprKind::Closure { .. }) {
                             self.closure_ast_bindings
                                 .insert(sname.clone(), init.clone());
@@ -11088,6 +11311,14 @@ impl<'a> FnEmitter<'a> {
                         {
                             self.tensor_static_dims.insert(sname.clone(), sd);
                         }
+                        // The rest is only true if `sname` holds the number `init` says it does.
+                        if !exact {
+                            self.settle(held);
+                            return Ok(Some(IrVal {
+                                reg: "0".to_string(),
+                                ty: ValType::Void,
+                            }));
+                        }
                         if let ExprKind::Binary { op: BinOp::Mul, lhs, rhs } = &init.kind {
                             if let (ExprKind::Path(lp), ExprKind::Path(rp)) = (&lhs.kind, &rhs.kind) {
                                 if lp.segments.len() == 1 && rp.segments.len() == 1 {
@@ -11097,7 +11328,7 @@ impl<'a> FnEmitter<'a> {
                                         && self.lookup_var(ln).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                                         && self.lookup_var(rn).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                                     {
-                                        self.proven_mul_vars.insert(sname.clone(), (ln.clone(), rn.clone()));
+                                        self.facts.proven_mul_vars.insert(sname.clone(), (ln.clone(), rn.clone()));
                                     }
                                 }
                             }
@@ -11117,7 +11348,7 @@ impl<'a> FnEmitter<'a> {
                                             && self.lookup_var(b).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                                             && self.lookup_var(c).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                                         {
-                                            self.proven_mul3_vars.insert(sname.clone(), (a.clone(), b.clone(), c.clone()));
+                                            self.facts.proven_mul3_vars.insert(sname.clone(), (a.clone(), b.clone(), c.clone()));
                                         }
                                     }
                                 }
@@ -11149,11 +11380,11 @@ impl<'a> FnEmitter<'a> {
                                             {
                                                 let (xv, yv, zv) = (&xp.segments[0], &yp.segments[0], &zp.segments[0]);
                                                 let (sxv, syv) = (&sxp.segments[0], &syp.segments[0]);
-                                                if self.proven_var_lt.get(xv).is_some_and(|b| b == sxv)
-                                                    && self.proven_var_lt.get(yv).is_some_and(|b| b == syv)
+                                                if self.facts.proven_var_lt.get(xv).is_some_and(|b| b.contains(sxv))
+                                                    && self.facts.proven_var_lt.get(yv).is_some_and(|b| b.contains(syv))
                                                 {
-                                                    if let Some(szv) = self.proven_var_lt.get(zv).cloned() {
-                                                        self.proven_3d_idx.insert(
+                                                    if let Some(szv) = self.facts.proven_var_lt.get(zv).and_then(|b| b.iter().min()).cloned() {
+                                                        self.facts.proven_3d_idx.insert(
                                                             sname.clone(),
                                                             (zv.clone(), yv.clone(), xv.clone(), szv, syv.clone(), sxv.clone()),
                                                         );
@@ -11170,23 +11401,7 @@ impl<'a> FnEmitter<'a> {
                                     .lookup_var(sname)
                                     .is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                             {
-                                self.proven_const_u64.insert(sname.clone(), *value as u64);
-                            }
-                        } else if let ExprKind::Binary { op: BinOp::BitAnd, lhs, rhs } = &init.kind {
-                            if self
-                                .lookup_var(sname)
-                                .is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
-                            {
-                                let mask = match (&lhs.kind, &rhs.kind) {
-                                    (_, ExprKind::Literal(Literal::Int { value, .. })) => Some(*value as u64),
-                                    (ExprKind::Literal(Literal::Int { value, .. }), _) => Some(*value as u64),
-                                    _ => None,
-                                };
-                                if let Some(m) = mask {
-                                    if m < u64::MAX {
-                                        self.proven_var_const_lt.insert(sname.clone(), m + 1);
-                                    }
-                                }
+                                self.facts.proven_const_u64.insert(sname.clone(), *value as u64);
                             }
                         } else if let ExprKind::Binary { op: BinOp::Sub, lhs, rhs } = &init.kind {
                             if self
@@ -11199,37 +11414,19 @@ impl<'a> FnEmitter<'a> {
                                     if lp.segments.len() == 1 && *value > 0 {
                                         let bname = &lp.segments[0];
                                         let k = *value as u64;
-                                        let non_underflow = self.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
-                                            || self.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
+                                        let non_underflow = self.facts.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
+                                            || self.facts.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
                                         if non_underflow {
-                                            self.proven_sub_const.insert(sname.clone(), (bname.clone(), k));
+                                            self.facts.proven_sub_const.insert(sname.clone(), (bname.clone(), k));
                                         }
                                     }
                                 }
-                            }
-                        } else if let ExprKind::Binary { op: BinOp::Rem, rhs, .. } = &init.kind {
-                            if self
-                                .lookup_var(sname)
-                                .is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
-                            {
-                                if let ExprKind::Literal(Literal::Int { value, .. }) = &rhs.kind {
-                                    if *value > 0 {
-                                        self.proven_var_const_lt.insert(sname.clone(), *value as u64);
-                                    }
-                                }
-                            }
-                        } else if self
-                            .lookup_var(sname)
-                            .is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
-                        {
-                            if let Some(ub) = self.expr_const_lt(init) {
-                                self.proven_var_const_lt.insert(sname.clone(), ub);
                             }
                         }
                         if let ExprKind::Alloc { size, .. } = &init.kind {
                             if let ExprKind::Literal(Literal::Int { value, .. }) = &size.kind {
                                 if *value > 0 {
-                                    self.proven_min_slice_lens.insert(sname.clone(), *value as u64);
+                                    self.facts.proven_min_slice_lens.insert(sname.clone(), *value as u64);
                                 }
                             } else if let ExprKind::Path(mp) = &size.kind {
                                 if mp.segments.len() == 1 {
@@ -11238,14 +11435,14 @@ impl<'a> FnEmitter<'a> {
                                         .lookup_var(mn)
                                         .is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                                     {
-                                        self.proven_upper_bounds
+                                        self.facts.proven_upper_bounds
                                             .entry(mn.clone())
                                             .or_default()
                                             .insert(sname.clone());
                                     }
-                                    if let Some(&c) = self.proven_const_u64.get(mn) {
+                                    if let Some(&c) = self.facts.proven_const_u64.get(mn) {
                                         if c > 0 {
-                                            self.proven_min_slice_lens.insert(sname.clone(), c);
+                                            self.facts.proven_min_slice_lens.insert(sname.clone(), c);
                                         }
                                     }
                                 }
@@ -11264,7 +11461,7 @@ impl<'a> FnEmitter<'a> {
                                                     .lookup_var(mn)
                                                     .is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                                                 {
-                                                    self.proven_upper_bounds
+                                                    self.facts.proven_upper_bounds
                                                         .entry(mn.clone())
                                                         .or_default()
                                                         .insert(sname.clone());
@@ -11281,7 +11478,7 @@ impl<'a> FnEmitter<'a> {
                                         && self.lookup_var(sname).is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)))
                                         && self.is_slice_len_receiver(&sp.segments[0])
                                     {
-                                        self.proven_upper_bounds
+                                        self.facts.proven_upper_bounds
                                             .entry(sname.clone())
                                             .or_default()
                                             .insert(sp.segments[0].clone());
@@ -11298,14 +11495,14 @@ impl<'a> FnEmitter<'a> {
                                     if let ExprKind::Path(tp) = &tbl.kind {
                                         if tp.segments.len() == 1 {
                                             let tn = &tp.segments[0];
-                                            let keys: Vec<String> = self
+                                            let keys: Vec<String> = self.facts
                                                 .proven_upper_bounds
                                                 .iter()
                                                 .filter(|(_, set)| set.contains(tn))
                                                 .map(|(k, _)| k.clone())
                                                 .collect();
                                             for k in keys {
-                                                self.proven_upper_bounds
+                                                self.facts.proven_upper_bounds
                                                     .entry(k)
                                                     .or_default()
                                                     .insert(sname.clone());
@@ -11317,6 +11514,8 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                 }
+                self.drop_aliased_facts();
+                self.settle(held);
                 Ok(Some(IrVal {
                     reg: "0".to_string(),
                     ty: ValType::Void,
@@ -11381,15 +11580,16 @@ impl<'a> FnEmitter<'a> {
                     self.drain_statement_temps(temp_mark);
                 }
                 if !matches!(lhs.kind, ExprKind::Index { .. }) {
+                    let held = self.hold_changed_by(rhs);
                     if let ExprKind::Path(lp) = &lhs.kind {
                         if lp.segments.len() == 1 {
                             let vname = &lp.segments[0];
                             let wuffs_next = {
                                 let t0 = std::time::Instant::now();
-                                let mut next = self.wuffs_bce.clone();
+                                let mut next = self.facts.wuffs_bce.clone();
                                 let env = FnBceEnv {
                                     vars: &self.vars,
-                                    consts_int: &self.mod_emit.consts_int,
+                                    consts: &self.mod_emit.range_consts,
                                     hir_node_types: &self.hir.node_types,
                                     expr_vals: &self.expr_vals,
                                     ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
@@ -11399,13 +11599,15 @@ impl<'a> FnEmitter<'a> {
                                 next
                             };
                             self.invalidate_proven_bounds_for_var(vname);
-                            self.wuffs_bce = wuffs_next;
+                            self.tensor_static_dims.remove(vname);
+                            self.facts.wuffs_bce = wuffs_next;
                         } else if let Some(root) = Self::extract_root_ident_expr(lhs) {
                             self.invalidate_proven_bounds_for_var(&root);
                         }
                     } else if let Some(root) = Self::extract_root_ident_expr(lhs) {
                         self.invalidate_proven_bounds_for_var(&root);
                     }
+                    self.settle(held);
                 }
 
                 Ok(Some(IrVal {
@@ -11480,6 +11682,7 @@ impl<'a> FnEmitter<'a> {
                     self.start_bb(&ok_bb);
                     self.emit_assume(&b1.reg);
                     self.record_proven_upper_bounds_from_cond(cond);
+                    self.drop_aliased_facts();
                     self.wuffs_record_cond(cond);
                 }
                 Ok(Some(IrVal {
@@ -11746,6 +11949,17 @@ impl<'a> FnEmitter<'a> {
         line: u32,
     ) -> Result<(String, ValType, Option<String>, bool), CodegenError> {
         match &expr.kind {
+            ExprKind::Path(_) => self.emit_place_held(expr, line),
+            _ => self.with_changes_held(expr, |fe| fe.emit_place_held(expr, line)),
+        }
+    }
+
+    fn emit_place_held(
+        &mut self,
+        expr: &Expr,
+        line: u32,
+    ) -> Result<(String, ValType, Option<String>, bool), CodegenError> {
+        match &expr.kind {
             ExprKind::Path(p) if p.segments.len() == 1 => {
                 let name = &p.segments[0];
                 let lv = self
@@ -11844,107 +12058,13 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    /// Sound strict upper bound `UB` (meaning `0 <= expr < UB`) for non-negative unsigned index expressions.
-    /// Enables exact N-D strided / affine BCE such as `q * dim + k`, `d_base + k`, `z * H * W + y * W + x`.
+    /// Strict upper bound `UB` (`0 <= expr < UB`) for index expressions such as `q * dim + k`.
     fn expr_const_lt(&self, expr: &Expr) -> Option<u64> {
-        match &expr.kind {
-            ExprKind::Literal(Literal::Int { value, .. }) => {
-                u64::try_from(*value).ok()?.checked_add(1)
-            }
-            ExprKind::Path(ip) if ip.segments.len() == 1 => {
-                let v = &ip.segments[0];
-                if let Some(&c) = self.proven_const_u64.get(v) {
-                    c.checked_add(1)
-                } else {
-                    self.proven_var_const_lt.get(v).copied()
-                }
-            }
-            ExprKind::Binary { op: BinOp::Add, lhs, rhs } => {
-                let u1 = self.expr_const_lt(lhs)?;
-                let u2 = self.expr_const_lt(rhs)?;
-                if u1 == 0 || u2 == 0 {
-                    return None;
-                }
-                let max_sum = (u1 as u128 - 1).checked_add(u2 as u128 - 1)?;
-                u64::try_from(max_sum.checked_add(1)?).ok()
-            }
-            ExprKind::Binary { op: BinOp::Mul, lhs, rhs } => {
-                let u1 = self.expr_const_lt(lhs)?;
-                let u2 = self.expr_const_lt(rhs)?;
-                if u1 == 0 || u2 == 0 {
-                    return None;
-                }
-                let max_prod = (u1 as u128 - 1).checked_mul(u2 as u128 - 1)?;
-                u64::try_from(max_prod.checked_add(1)?).ok()
-            }
-            ExprKind::Binary { op: BinOp::BitAnd, lhs, rhs } => {
-                match (self.expr_const_lt(lhs), self.expr_const_lt(rhs)) {
-                    (Some(u1), Some(u2)) => Some(u1.min(u2)),
-                    (Some(u), None) | (None, Some(u)) => Some(u),
-                    (None, None) => None,
-                }
-            }
-            ExprKind::Binary { op: BinOp::Rem, rhs, .. } => {
-                match &rhs.kind {
-                    ExprKind::Literal(Literal::Int { value, .. }) if *value > 0 => {
-                        u64::try_from(*value).ok()
-                    }
-                    ExprKind::Path(vp) if vp.segments.len() == 1 => {
-                        self.proven_const_u64.get(&vp.segments[0]).copied().filter(|&c| c > 0)
-                    }
-                    _ => None,
-                }
-            }
-            ExprKind::Binary { op: BinOp::Shl, lhs, rhs } => {
-                let u1 = self.expr_const_lt(lhs)?;
-                if u1 == 0 {
-                    return None;
-                }
-                let shift = match &rhs.kind {
-                    ExprKind::Literal(Literal::Int { value, .. }) if *value < 64 => {
-                        Some(*value as u32)
-                    }
-                    ExprKind::Path(vp) if vp.segments.len() == 1 => {
-                        self.proven_const_u64
-                            .get(&vp.segments[0])
-                            .copied()
-                            .filter(|&c| c < 64)
-                            .map(|c| c as u32)
-                    }
-                    _ => None,
-                }?;
-                let max_v = (u1 as u128 - 1).checked_shl(shift)?;
-                u64::try_from(max_v.checked_add(1)?).ok()
-            }
-            ExprKind::Binary { op: BinOp::Shr, lhs, rhs } => {
-                let u1 = self.expr_const_lt(lhs)?;
-                if u1 == 0 {
-                    return None;
-                }
-                if let ExprKind::Literal(Literal::Int { value, .. }) = &rhs.kind {
-                    if *value < 64 {
-                        let max_v = (u1 - 1) >> (*value as u32);
-                        return max_v.checked_add(1);
-                    }
-                }
-                None
-            }
-            ExprKind::Binary { op: BinOp::Div, lhs, rhs } => {
-                let u1 = self.expr_const_lt(lhs)?;
-                if u1 == 0 {
-                    return None;
-                }
-                if let ExprKind::Literal(Literal::Int { value, .. }) = &rhs.kind {
-                    if *value > 0 {
-                        let d = u64::try_from(*value).ok()?;
-                        let max_v = (u1 - 1) / d;
-                        return max_v.checked_add(1);
-                    }
-                }
-                None
-            }
-            _ => None,
+        let iv = self.facts.wuffs_bce.eval_interval(expr, &self.bce_env())?;
+        if iv.lo < 0 {
+            return None;
         }
+        u64::try_from(iv.hi).ok()?.checked_add(1)
     }
 
     fn emit_assume(&mut self, cond_reg: &str) {
@@ -11962,10 +12082,37 @@ impl<'a> FnEmitter<'a> {
         self.mod_emit.assumes_emitted += 1;
     }
 
-    fn emit_bounds_check(&mut self, idx_val: IrVal, len_reg: &str, line: u32) -> String {
-        self.mod_emit.bce_remaining += 1;
-        let uty = self.usize_ir();
+    /// A place in a list, in the size of a pointer. A wider number that doesn't fit is past the end
+    /// of every list: cut down, `s[2^64 + 1]` would be `s[1]`.
+    fn list_place(&mut self, v: IrVal, line: u32, said: &str) -> IrVal {
+        let bits = self.mod_emit.tctx.target.ptr_bits();
+        if let ValType::Int(w) | ValType::UInt(w) = v.ty {
+            if w > bits {
+                let fits = self.next_reg("idx_fits");
+                self.emit_line(format!("{fits} = icmp ult i{w} {}, {}", v.reg, 1u128 << bits));
+                let ok = self.next_bb("idx_fits");
+                let fail = self.next_bb("idx_oob");
+                self.emit_line(format!("br i1 {fits}, label %{ok}, label %{fail}"));
+                self.start_bb(&fail);
+                self.emit_trap(&format!("{said}index out of bounds"), line);
+                self.start_bb(&ok);
+            }
+        }
         let u_type = self.usize_ty();
+        self.coerce(v, &u_type)
+    }
+
+    fn emit_bounds_check(&mut self, idx_val: IrVal, len_reg: &str, line: u32) -> String {
+        self.emit_bounds_check_unless(Proof::None, idx_val, len_reg, line)
+    }
+
+    /// The place in the list, checked unless there is a proof that it fits.
+    fn emit_bounds_check_unless(&mut self, proof: Proof, idx_val: IrVal, len_reg: &str, line: u32) -> String {
+        let Some(said) = self.mod_emit.checks.want(proof) else {
+            let u_type = self.usize_ty();
+            return self.coerce(idx_val, &u_type).reg;
+        };
+        let uty = self.usize_ir();
         if let ValType::Int(w) = idx_val.ty {
             let nonneg = self.next_reg("idx_nonneg");
             self.emit_line(format!("{nonneg} = icmp sge i{w} {}, 0", idx_val.reg));
@@ -11973,17 +12120,17 @@ impl<'a> FnEmitter<'a> {
             let fail0 = self.next_bb("idx_oob");
             self.emit_line(format!("br i1 {nonneg}, label %{ok0}, label %{fail0}"));
             self.start_bb(&fail0);
-            self.emit_trap("index out of bounds (negative)", line);
+            self.emit_trap(&format!("{said}index out of bounds (negative)"), line);
             self.start_bb(&ok0);
         }
-        let idx_u = self.coerce(idx_val, &u_type);
+        let idx_u = self.list_place(idx_val, line, said);
         let inb = self.next_reg("idx_inb");
         self.emit_line(format!("{inb} = icmp ult {uty} {}, {len_reg}", idx_u.reg));
         let ok1 = self.next_bb("idx_ok");
         let fail1 = self.next_bb("idx_oob");
         self.emit_line(format!("br i1 {inb}, label %{ok1}, label %{fail1}"));
         self.start_bb(&fail1);
-        self.emit_trap("index out of bounds", line);
+        self.emit_trap(&format!("{said}index out of bounds"), line);
         self.start_bb(&ok1);
         idx_u.reg
     }
@@ -12824,13 +12971,8 @@ impl<'a> FnEmitter<'a> {
             let idx_v = self
                 .emit_expr(&indices[0], Some(&u_type))?
                 .ok_or_else(|| CodegenError::Internal("diverging index".into()))?;
-            let idx_reg = if self.wuffs_prove_array_window(target, &indices[0], 1, len as u64) {
-                self.mod_emit.bce_elided += 1;
-                self.mod_emit.wuffs_bce_elided += 1;
-                self.coerce(idx_v, &u_type).reg
-            } else {
-                self.emit_bounds_check(idx_v, &len.to_string(), line)
-            };
+            let proof = Proof::range(self.wuffs_prove_array_window(target, &indices[0], 1, len as u64));
+            let idx_reg = self.emit_bounds_check_unless(proof, idx_v, &len.to_string(), line);
             let arr_ir = format!("[{len} x {}]", self.mod_emit.tctx.ir_mem_ty(&elem));
             let gep = self.next_reg("gep_arr");
             self.emit_line(format!(
@@ -12895,9 +13037,12 @@ impl<'a> FnEmitter<'a> {
                     }
                     _ => None,
                 };
+                // `s[({ s = b; k }) % s.len]`: the list under the name is not the one being read.
+                let target_root_name = target_root_name
+                    .filter(|sname| !self.facts.wuffs_bce.aliased().contains(*sname));
                 let proven_ok = if let Some(sname) = target_root_name {
                     (match &indices[0].kind {
-                        ExprKind::Path(ip) if ip.segments.len() == 1 => self
+                        ExprKind::Path(ip) if ip.segments.len() == 1 => self.facts
                             .proven_inbounds_slices
                             .get(&ip.segments[0])
                             .is_some_and(|set| set.contains(sname)),
@@ -12910,7 +13055,7 @@ impl<'a> FnEmitter<'a> {
                                 &lhs.kind,
                                 ExprKind::Path(ip)
                                     if ip.segments.len() == 1
-                                        && self
+                                        && self.facts
                                             .proven_plus1_slices
                                             .get(&ip.segments[0])
                                             .is_some_and(|set| set.contains(sname))
@@ -12927,16 +13072,16 @@ impl<'a> FnEmitter<'a> {
                         // sname[y * w + x], sname[(y +- 1) * w + (x +- 1)]
                         // Sound when unsigned 0 <= y_eff < h, 0 <= x_eff < w, and total = h * w <= sname.len
                         if let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = &indices[0].kind {
-                            let axis_bound = |e: &Expr| -> Option<&String> {
+                            let axis_bound = |e: &Expr| -> Option<&HashSet<String>> {
                                 match &e.kind {
                                     ExprKind::Path(p) if p.segments.len() == 1 => {
-                                        self.proven_var_lt.get(&p.segments[0])
+                                        self.facts.proven_var_lt.get(&p.segments[0])
                                     }
                                     ExprKind::Binary { op: BinOp::Add | BinOp::Sub, lhs: al, rhs: ar } => {
                                         if matches!(ar.kind, ExprKind::Literal(Literal::Int { value: 1, .. })) {
                                             if let ExprKind::Path(vp) = &al.kind {
                                                 if vp.segments.len() == 1 {
-                                                    return self.proven_var_interior.get(&vp.segments[0]);
+                                                    return self.facts.proven_var_interior.get(&vp.segments[0]);
                                                 }
                                             }
                                         }
@@ -12945,7 +13090,7 @@ impl<'a> FnEmitter<'a> {
                                         {
                                             if let ExprKind::Path(vp) = &ar.kind {
                                                 if vp.segments.len() == 1 {
-                                                    return self.proven_var_interior.get(&vp.segments[0]);
+                                                    return self.facts.proven_var_interior.get(&vp.segments[0]);
                                                 }
                                             }
                                         }
@@ -12958,17 +13103,17 @@ impl<'a> FnEmitter<'a> {
                                 if let ExprKind::Binary { op: BinOp::Mul, lhs: ml, rhs: mr } = &mul_e.kind {
                                     if let Some(w_bound) = axis_bound(add_e) {
                                         let y_expr = match (&ml.kind, &mr.kind) {
-                                            (_, ExprKind::Path(p)) if p.segments.len() == 1 && &p.segments[0] == w_bound => Some(ml.as_ref()),
-                                            (ExprKind::Path(p), _) if p.segments.len() == 1 && &p.segments[0] == w_bound => Some(mr.as_ref()),
+                                            (_, ExprKind::Path(p)) if p.segments.len() == 1 && w_bound.contains(&p.segments[0]) => Some((ml.as_ref(), &p.segments[0])),
+                                            (ExprKind::Path(p), _) if p.segments.len() == 1 && w_bound.contains(&p.segments[0]) => Some((mr.as_ref(), &p.segments[0])),
                                             _ => None,
                                         };
-                                        if let Some(ye) = y_expr {
+                                        if let Some((ye, w_bound)) = y_expr {
                                             if let Some(h_bound) = axis_bound(ye) {
-                                                for (tot, (f1, f2)) in &self.proven_mul_vars {
-                                                    if (f1 == h_bound && f2 == w_bound)
-                                                        || (f1 == w_bound && f2 == h_bound)
+                                                for (tot, (f1, f2)) in &self.facts.proven_mul_vars {
+                                                    if (h_bound.contains(f1) && f2 == w_bound)
+                                                        || (f1 == w_bound && h_bound.contains(f2))
                                                     {
-                                                        if self
+                                                        if self.facts
                                                             .proven_upper_bounds
                                                             .get(tot)
                                                             .is_some_and(|set| set.contains(sname))
@@ -12982,22 +13127,22 @@ impl<'a> FnEmitter<'a> {
                                     }
                                 } else if let ExprKind::Path(mp) = &mul_e.kind {
                                     if mp.segments.len() == 1 {
-                                        if let Some((a, b)) = self.proven_mul_vars.get(&mp.segments[0]) {
+                                        if let Some((a, b)) = self.facts.proven_mul_vars.get(&mp.segments[0]) {
                                             if let Some(w_bound) = axis_bound(add_e) {
-                                                let y_var = if b == w_bound {
-                                                    Some(a)
-                                                } else if a == w_bound {
-                                                    Some(b)
+                                                let y_var = if w_bound.contains(b) {
+                                                    Some((a, b))
+                                                } else if w_bound.contains(a) {
+                                                    Some((b, a))
                                                 } else {
                                                     None
                                                 };
-                                                if let Some(yv) = y_var {
-                                                    if let Some(h_bound) = self.proven_var_lt.get(yv) {
-                                                        for (tot, (f1, f2)) in &self.proven_mul_vars {
-                                                            if (f1 == h_bound && f2 == w_bound)
-                                                                || (f1 == w_bound && f2 == h_bound)
+                                                if let Some((yv, w_bound)) = y_var {
+                                                    if let Some(h_bound) = self.facts.proven_var_lt.get(yv) {
+                                                        for (tot, (f1, f2)) in &self.facts.proven_mul_vars {
+                                                            if (h_bound.contains(f1) && f2 == w_bound)
+                                                                || (f1 == w_bound && h_bound.contains(f2))
                                                             {
-                                                                if self
+                                                                if self.facts
                                                                     .proven_upper_bounds
                                                                     .get(tot)
                                                                     .is_some_and(|set| set.contains(sname))
@@ -13022,8 +13167,8 @@ impl<'a> FnEmitter<'a> {
                         // Rattle-inspired 3D affine + 6-neighbor interior stencil BCE:
                         // sname[idx], sname[idx +- 1], sname[idx +- sx], sname[idx +- sx * sy]
                         let has_3d_bound = |szv: &str, syv: &str, sxv: &str| -> bool {
-                            for (tot, (a, b, c)) in &self.proven_mul3_vars {
-                                if self.proven_upper_bounds.get(tot).is_some_and(|set| set.contains(sname)) {
+                            for (tot, (a, b, c)) in &self.facts.proven_mul3_vars {
+                                if self.facts.proven_upper_bounds.get(tot).is_some_and(|set| set.contains(sname)) {
                                     let mut lhs_s = [a.as_str(), b.as_str(), c.as_str()];
                                     let mut rhs_s = [szv, syv, sxv];
                                     lhs_s.sort();
@@ -13037,7 +13182,7 @@ impl<'a> FnEmitter<'a> {
                         };
                         match &indices[0].kind {
                             ExprKind::Path(ip) if ip.segments.len() == 1 => {
-                                if let Some((_, _, _, szv, syv, sxv)) = self.proven_3d_idx.get(&ip.segments[0]) {
+                                if let Some((_, _, _, szv, syv, sxv)) = self.facts.proven_3d_idx.get(&ip.segments[0]) {
                                     has_3d_bound(szv, syv, sxv)
                                 } else {
                                     false
@@ -13046,12 +13191,12 @@ impl<'a> FnEmitter<'a> {
                             ExprKind::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs } => {
                                 if let ExprKind::Path(ip) = &lhs.kind {
                                     if ip.segments.len() == 1 {
-                                        if let Some((zv, yv, xv, szv, syv, sxv)) = self.proven_3d_idx.get(&ip.segments[0]) {
+                                        if let Some((zv, yv, xv, szv, syv, sxv)) = self.facts.proven_3d_idx.get(&ip.segments[0]) {
                                             if has_3d_bound(szv, syv, sxv) {
                                                 let ok_x = matches!(rhs.kind, ExprKind::Literal(Literal::Int { value: 1, .. }))
-                                                    && self.proven_var_interior.get(xv).is_some_and(|b| b == sxv);
+                                                    && self.facts.proven_var_interior.get(xv).is_some_and(|b| b.contains(sxv));
                                                 let ok_y = matches!(&rhs.kind, ExprKind::Path(rp) if rp.segments.len() == 1 && rp.segments[0] == *sxv)
-                                                    && self.proven_var_interior.get(yv).is_some_and(|b| b == syv);
+                                                    && self.facts.proven_var_interior.get(yv).is_some_and(|b| b.contains(syv));
                                                 let ok_z = match &rhs.kind {
                                                     ExprKind::Binary { op: BinOp::Mul, lhs: ml, rhs: mr } => {
                                                         match (&ml.kind, &mr.kind) {
@@ -13060,7 +13205,7 @@ impl<'a> FnEmitter<'a> {
                                                             {
                                                                 let (a, b) = (&p1.segments[0], &p2.segments[0]);
                                                                 ((a == sxv && b == syv) || (a == syv && b == sxv))
-                                                                    && self.proven_var_interior.get(zv).is_some_and(|bnd| bnd == szv)
+                                                                    && self.facts.proven_var_interior.get(zv).is_some_and(|b| b.contains(szv))
                                                             }
                                                             _ => false,
                                                         }
@@ -13088,12 +13233,12 @@ impl<'a> FnEmitter<'a> {
                         // sname[i], sname[i - K] (K <= min_lo), sname[i + K] / sname[K + i] (K <= margin_hi)
                         // where min_lo <= i < base_bound - margin_hi and base_bound <= sname.len
                         let check_win = |var_name: &str, lo_need: u64, hi_need: u64| -> bool {
-                            if let Some((min_lo, base_b, margin_hi)) = self.proven_var_window.get(var_name) {
+                            if let Some((min_lo, base_b, margin_hi)) = self.facts.proven_var_window.get(var_name) {
                                 if lo_need <= *min_lo && hi_need <= *margin_hi {
-                                    if self.proven_upper_bounds.get(base_b).is_some_and(|set| set.contains(sname)) {
+                                    if self.facts.proven_upper_bounds.get(base_b).is_some_and(|set| set.contains(sname)) {
                                         return true;
                                     }
-                                    if let (Some(&bv), Some(&ml)) = (self.proven_const_u64.get(base_b), self.proven_min_slice_lens.get(sname)) {
+                                    if let (Some(&bv), Some(&ml)) = (self.facts.proven_const_u64.get(base_b), self.facts.proven_min_slice_lens.get(sname)) {
                                         if bv <= ml {
                                             return true;
                                         }
@@ -13130,7 +13275,7 @@ impl<'a> FnEmitter<'a> {
                         // Constant-length + bitmask/modulo/shift BCE:
                         // sname[k] where k < ub <= min_len(sname), sname[x & mask_var], sname[x % cap_var],
                         // sname[i << s], sname[(i << s) + 1], or sname[CONST] where CONST < min_len.
-                        if let Some(&min_len) = self.proven_min_slice_lens.get(sname) {
+                        if let Some(&min_len) = self.facts.proven_min_slice_lens.get(sname) {
                             self.expr_const_lt(&indices[0]).is_some_and(|ub| ub <= min_len)
                         } else {
                             false
@@ -13151,7 +13296,7 @@ impl<'a> FnEmitter<'a> {
                                     )
                                 }
                                 ExprKind::Path(np) if np.segments.len() == 1 => {
-                                    self.proven_upper_bounds
+                                    self.facts.proven_upper_bounds
                                         .get(&np.segments[0])
                                         .is_some_and(|set| set.contains(sname))
                                 }
@@ -13173,18 +13318,20 @@ impl<'a> FnEmitter<'a> {
                             }
                             let bn = &bp.segments[0];
                             let dn = &dp.segments[0];
-                            if let Some((_, limit, margin_hi)) = self.proven_var_window.get(dn) {
+                            if let Some((_, limit, margin_hi)) = self.facts.proven_var_window.get(dn) {
                                 if k_need <= *margin_hi
-                                    && self.proven_len_sum_ge.contains(&(bn.clone(), limit.clone(), sname.to_string()))
+                                    && self.facts.proven_len_sum_ge.contains(&(bn.clone(), limit.clone(), sname.to_string()))
                                 {
                                     return true;
                                 }
                             }
                             if k_need == 0 {
-                                if let Some(limit) = self.proven_var_lt.get(dn) {
-                                    if self.proven_len_sum_ge.contains(&(bn.clone(), limit.clone(), sname.to_string())) {
-                                        return true;
-                                    }
+                                if self.facts.proven_var_lt.get(dn).is_some_and(|limits| {
+                                    limits.iter().any(|limit| {
+                                        self.facts.proven_len_sum_ge.contains(&(bn.clone(), limit.clone(), sname.to_string()))
+                                    })
+                                }) {
+                                    return true;
                                 }
                             }
                             false
@@ -13221,15 +13368,8 @@ impl<'a> FnEmitter<'a> {
                     false
                 };
                 let is_proven_u = legacy_proven_u || wuffs_proven;
-                let idx_reg = if is_proven_u {
-                    self.mod_emit.bce_elided += 1;
-                    if wuffs_proven {
-                        self.mod_emit.wuffs_bce_elided += 1;
-                    }
-                    self.coerce(idx_v, &u_type).reg
-                } else {
-                    self.emit_bounds_check(idx_v, &len_reg, line)
-                };
+                let proof = if legacy_proven_u { Proof::Fact } else { Proof::range(wuffs_proven) };
+                let idx_reg = self.emit_bounds_check_unless(proof, idx_v, &len_reg, line);
                 let e_ir = self.mod_emit.tctx.ir_mem_ty(&elem);
                 let gep = self.next_reg("gep_sl");
                 // LLVM 19 `nuw` on proven-inbounds unsigned slice GEP preserves SCEV no-wrap
@@ -13245,13 +13385,8 @@ impl<'a> FnEmitter<'a> {
                 let idx_v = self
                     .emit_expr(&indices[0], Some(&u_type))?
                     .ok_or_else(|| CodegenError::Internal("diverging index".into()))?;
-                let idx_reg = if self.wuffs_prove_array_window(target, &indices[0], 1, len as u64) {
-                    self.mod_emit.bce_elided += 1;
-                    self.mod_emit.wuffs_bce_elided += 1;
-                    self.coerce(idx_v, &u_type).reg
-                } else {
-                    self.emit_bounds_check(idx_v, &len.to_string(), line)
-                };
+                let proof = Proof::range(self.wuffs_prove_array_window(target, &indices[0], 1, len as u64));
+                let idx_reg = self.emit_bounds_check_unless(proof, idx_v, &len.to_string(), line);
                 let arr_ir = format!("[{len} x {}]", self.mod_emit.tctx.ir_mem_ty(&elem));
                 let gep = self.next_reg("gep_rarr");
                 self.emit_line(format!(
@@ -13268,13 +13403,8 @@ impl<'a> FnEmitter<'a> {
                 let idx_v = self
                     .emit_expr(&indices[0], Some(&u_type))?
                     .ok_or_else(|| CodegenError::Internal("diverging index".into()))?;
-                let idx_reg = if self.wuffs_prove_array_window(target, &indices[0], 1, len as u64) {
-                    self.mod_emit.bce_elided += 1;
-                    self.mod_emit.wuffs_bce_elided += 1;
-                    self.coerce(idx_v, &u_type).reg
-                } else {
-                    self.emit_bounds_check(idx_v, &len.to_string(), line)
-                };
+                let proof = Proof::range(self.wuffs_prove_array_window(target, &indices[0], 1, len as u64));
+                let idx_reg = self.emit_bounds_check_unless(proof, idx_v, &len.to_string(), line);
                 let gep = self.next_reg("gep_arrv");
                 self.emit_line(format!(
                     "{gep} = getelementptr inbounds {arr_ir}, ptr {tmp}, {uty} 0, {uty} {idx_reg}"
@@ -14491,7 +14621,57 @@ impl<'a> FnEmitter<'a> {
         Ok(IrVal { reg: s3, ty: out_ty })
     }
 
+    /// Facts are about variables as they are now. `i + ({ i = 0; i } & 7)` read `i` before it
+    /// changed, so what is known about the new `i` says nothing about the sum. While an expression
+    /// that changes a variable is written out, nothing is known about that variable, and it is
+    /// the same while something is learned from the expression.
+    fn hold_changed_by(&mut self, expr: &Expr) -> Option<Held> {
+        let mut names = HashSet::new();
+        WuffsBceState::collect_changed_by_expr(expr, &mut names);
+        (!names.is_empty()).then(|| self.facts.hold(names))
+    }
+
+    fn settle(&mut self, held: Option<Held>) {
+        if let Some(held) = held {
+            self.facts.settle(held);
+        }
+    }
+
+    /// Every expression and every place is written out through here. One that is made of steps
+    /// (a block, `if`, `match`) does them in order, so each step is looked at when it is reached.
+    fn with_changes_held<R>(&mut self, expr: &Expr, write: impl FnOnce(&mut Self) -> R) -> R {
+        let steps = matches!(
+            expr.kind,
+            ExprKind::Block(_)
+                | ExprKind::Region { .. }
+                | ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::ParReduce { .. }
+                | ExprKind::Closure { .. }
+        );
+        if self.changes_held && !steps {
+            return write(self);
+        }
+        let held = if steps { None } else { self.hold_changed_by(expr) };
+        let outer = std::mem::replace(&mut self.changes_held, !steps);
+        let out = write(self);
+        self.changes_held = outer;
+        self.settle(held);
+        out
+    }
+
     fn emit_expr(
+        &mut self,
+        expr: &Expr,
+        hint: Option<&ValType>,
+    ) -> Result<Option<IrVal>, CodegenError> {
+        match &expr.kind {
+            ExprKind::Literal(_) | ExprKind::Path(_) => self.emit_expr_held(expr, hint),
+            _ => self.with_changes_held(expr, |fe| fe.emit_expr_held(expr, hint)),
+        }
+    }
+
+    fn emit_expr_held(
         &mut self,
         expr: &Expr,
         hint: Option<&ValType>,
@@ -16416,15 +16596,7 @@ impl<'a> FnEmitter<'a> {
                 self.emit_line(format!("br i1 {}, label %{merge_bb}, label %{rhs_bb}", lv.reg));
             }
             self.start_bb(&rhs_bb);
-            let before_upper = self.proven_upper_bounds.clone();
-            let before_inb = self.proven_inbounds_slices.clone();
-            let before_p1 = self.proven_plus1_slices.clone();
-            let before_vlt = self.proven_var_lt.clone();
-            let before_vint = self.proven_var_interior.clone();
-            let before_vwin = self.proven_var_window.clone();
-            let before_vconst_lt = self.proven_var_const_lt.clone();
-            let before_3d = self.proven_3d_idx.clone();
-            let before_wuffs = self.wuffs_bce.clone();
+            let before = self.facts.clone();
             if op == BinOp::AndAnd {
                 self.wuffs_record_cond(lhs);
             } else {
@@ -16454,33 +16626,9 @@ impl<'a> FnEmitter<'a> {
                 self.invalidate_proven_bounds_for_var(&name);
             }
             if !rhs_terminated {
-                self.proven_upper_bounds =
-                    Self::intersect_bound_maps(&before_upper, &self.proven_upper_bounds);
-                self.proven_inbounds_slices =
-                    Self::intersect_bound_maps(&before_inb, &self.proven_inbounds_slices);
-                self.proven_plus1_slices =
-                    Self::intersect_bound_maps(&before_p1, &self.proven_plus1_slices);
-                self.proven_var_lt =
-                    Self::intersect_eq_maps(&before_vlt, &self.proven_var_lt);
-                self.proven_var_interior =
-                    Self::intersect_eq_maps(&before_vint, &self.proven_var_interior);
-                self.proven_var_window =
-                    Self::intersect_eq_maps(&before_vwin, &self.proven_var_window);
-                self.proven_var_const_lt =
-                    Self::intersect_eq_maps(&before_vconst_lt, &self.proven_var_const_lt);
-                self.proven_3d_idx =
-                    Self::intersect_eq_maps(&before_3d, &self.proven_3d_idx);
-                self.wuffs_bce = WuffsBceState::join(&before_wuffs, &self.wuffs_bce);
+                self.facts = Facts::join(&before, &self.facts);
             } else {
-                self.proven_upper_bounds = before_upper;
-                self.proven_inbounds_slices = before_inb;
-                self.proven_plus1_slices = before_p1;
-                self.proven_var_lt = before_vlt;
-                self.proven_var_interior = before_vint;
-                self.proven_var_window = before_vwin;
-                self.proven_var_const_lt = before_vconst_lt;
-                self.proven_3d_idx = before_3d;
-                self.wuffs_bce = before_wuffs;
+                self.facts = before;
             }
             let rhs_end_bb = self.cur_bb.clone();
             let rv_reg = if !rhs_terminated {
@@ -16726,6 +16874,9 @@ impl<'a> FnEmitter<'a> {
             && both_u64
             && self.is_proven_no_overflow_uadd(lhs, rhs)
         {
+            if self.mod_emit.checks.testing() {
+                return Ok(Some(self.emit_checked_int_op("add", &common_ty, &lv.reg, &rv.reg, line, proofs::WRONG_PROOF)));
+            }
             let ir = self.mod_emit.tctx.ir_ty(&common_ty);
             let r = self.next_reg("add_nuw");
             self.emit_line(format!("{r} = add nuw {ir} {}, {}", lv.reg, rv.reg));
@@ -16745,10 +16896,10 @@ impl<'a> FnEmitter<'a> {
         let a = &lp.segments[0];
         let b = &rp.segments[0];
         let pair_proven = |base: &str, idx: &str| {
-            self.proven_var_lt.get(idx).is_some_and(|upper| {
-                self.proven_len_sum_ge
+            self.facts.proven_var_lt.get(idx).is_some_and(|uppers| {
+                self.facts.proven_len_sum_ge
                     .iter()
-                    .any(|(lb, ll, _)| lb == base && ll == upper)
+                    .any(|(lb, ll, _)| lb == base && uppers.contains(ll))
             })
         };
         pair_proven(a, b) || pair_proven(b, a)
@@ -16762,10 +16913,22 @@ impl<'a> FnEmitter<'a> {
         rhs_reg: &str,
         line: u32,
     ) -> IrVal {
+        self.emit_checked_int_op(op, ty, lhs_reg, rhs_reg, line, "")
+    }
+
+    fn emit_checked_int_op(
+        &mut self,
+        op: &str,
+        ty: &ValType,
+        lhs_reg: &str,
+        rhs_reg: &str,
+        line: u32,
+        said: &str,
+    ) -> IrVal {
         let msg = if self.in_contract {
-            format!("integer {op} overflow in contract")
+            format!("{said}integer {op} overflow in contract")
         } else {
-            format!("integer {op} overflow")
+            format!("{said}integer {op} overflow")
         };
         let ir = self.mod_emit.tctx.ir_ty(ty);
         let bits = match ty {
@@ -26307,7 +26470,9 @@ impl<'a> FnEmitter<'a> {
                 }
                 self.start_bb(&ok_bb);
                 self.record_proven_upper_bounds_from_cond(&args[0].value);
+                self.drop_aliased_facts();
                 self.record_proven_min_slice_lens_from_requires(&args[0].value);
+                self.drop_aliased_facts();
                 Ok(Some(Some(IrVal {
                     reg: "0".into(),
                     ty: ValType::Void,
@@ -26814,11 +26979,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     _ => false,
                 };
-                let off_u = if wuffs_ld_ok {
-                    self.mod_emit.bce_elided += 1;
-                    self.mod_emit.wuffs_bce_elided += 1;
-                    self.coerce(off_raw, &u_type)
-                } else {
+                let off_u = if let Some(said) = self.mod_emit.checks.want(Proof::range(wuffs_ld_ok)) {
                     if let ValType::Int(w) = off_raw.ty {
                         let nonneg = self.next_reg("re_off_nn");
                         self.emit_line(format!("{nonneg} = icmp sge i{w} {}, 0", off_raw.reg));
@@ -26826,7 +26987,7 @@ impl<'a> FnEmitter<'a> {
                         let fail0 = self.next_bb("re_oob");
                         self.emit_line(format!("br i1 {nonneg}, label %{ok0}, label %{fail0}"));
                         self.start_bb(&fail0);
-                        self.emit_trap("load_32 byte offset out of bounds (negative)", line);
+                        self.emit_trap(&format!("{said}load_32 byte offset out of bounds (negative)"), line);
                         self.start_bb(&ok0);
                     }
                     let off_u = self.coerce(off_raw, &u_type);
@@ -26842,9 +27003,11 @@ impl<'a> FnEmitter<'a> {
                     let fail_bb = self.next_bb("re_ld_oob");
                     self.emit_line(format!("br i1 {ok}, label %{ok_bb}, label %{fail_bb}"));
                     self.start_bb(&fail_bb);
-                    self.emit_trap("load_32 byte offset out of bounds", line);
+                    self.emit_trap(&format!("{said}load_32 byte offset out of bounds"), line);
                     self.start_bb(&ok_bb);
                     off_u
+                } else {
+                    self.coerce(off_raw, &u_type)
                 };
                 let bptr = self.next_reg("re_ld_ptr");
                 let gep_flags = if wuffs_ld_ok { "inbounds nuw" } else { "inbounds" };
@@ -26892,11 +27055,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     _ => false,
                 };
-                let off_u = if wuffs_st_ok {
-                    self.mod_emit.bce_elided += 1;
-                    self.mod_emit.wuffs_bce_elided += 1;
-                    self.coerce(off_raw, &u_type)
-                } else {
+                let off_u = if let Some(said) = self.mod_emit.checks.want(Proof::range(wuffs_st_ok)) {
                     if let ValType::Int(w) = off_raw.ty {
                         let nonneg = self.next_reg("re_st_nn");
                         self.emit_line(format!("{nonneg} = icmp sge i{w} {}, 0", off_raw.reg));
@@ -26904,7 +27063,7 @@ impl<'a> FnEmitter<'a> {
                         let fail0 = self.next_bb("re_st_oob");
                         self.emit_line(format!("br i1 {nonneg}, label %{ok0}, label %{fail0}"));
                         self.start_bb(&fail0);
-                        self.emit_trap("store_32 byte offset out of bounds (negative)", line);
+                        self.emit_trap(&format!("{said}store_32 byte offset out of bounds (negative)"), line);
                         self.start_bb(&ok0);
                     }
                     let off_u = self.coerce(off_raw, &u_type);
@@ -26920,9 +27079,11 @@ impl<'a> FnEmitter<'a> {
                     let fail_bb = self.next_bb("re_st_oob_bb");
                     self.emit_line(format!("br i1 {ok}, label %{ok_bb}, label %{fail_bb}"));
                     self.start_bb(&fail_bb);
-                    self.emit_trap("store_32 byte offset out of bounds", line);
+                    self.emit_trap(&format!("{said}store_32 byte offset out of bounds"), line);
                     self.start_bb(&ok_bb);
                     off_u
+                } else {
+                    self.coerce(off_raw, &u_type)
                 };
                 let bptr = self.next_reg("re_st_ptr");
                 let gep_flags = if wuffs_st_ok { "inbounds nuw" } else { "inbounds" };
@@ -31313,7 +31474,7 @@ impl<'a> FnEmitter<'a> {
             self.emit_trap(trap_msg, line);
             self.start_bb(&ok_bb);
         }
-        Ok(Some(self.coerce(v, &u_type)))
+        Ok(Some(self.list_place(v, line, "")))
     }
 
     /// Narrow an integer flag argument to `i32` without silent `i64 -> i32` wraparound
@@ -36484,21 +36645,20 @@ impl<'a> FnEmitter<'a> {
                                         .lookup_var(iname)
                                         .is_some_and(|lv| matches!(lv.ty, ValType::UInt(_)));
                                     if idx_is_uint {
-                                        return self
+                                        return self.facts
                                             .proven_inbounds_slices
                                             .get(iname)
                                             .is_some_and(|set| set.contains(sname))
                                             || self
-                                                .proven_var_const_lt
-                                                .get(iname)
-                                                .zip(self.proven_min_slice_lens.get(sname))
-                                                .is_some_and(|(lt, min_len)| lt <= min_len);
+                                                .expr_const_lt(&indices[0])
+                                                .zip(self.facts.proven_min_slice_lens.get(sname))
+                                                .is_some_and(|(lt, min_len)| lt <= *min_len);
                                     }
                                 }
                                 ExprKind::Binary { op: BinOp::BitAnd, lhs, rhs } => {
                                     if let ExprKind::Literal(Literal::Int { value: mask, .. }) = &rhs.kind {
                                         let max_idx = (*mask as u64).saturating_add(1);
-                                        if self.proven_min_slice_lens.get(sname).is_some_and(|&ml| max_idx <= ml) {
+                                        if self.facts.proven_min_slice_lens.get(sname).is_some_and(|&ml| max_idx <= ml) {
                                             return self.is_pure_select_expr(lhs, depth + 1);
                                         }
                                     }
@@ -36510,7 +36670,7 @@ impl<'a> FnEmitter<'a> {
                                             Some(ValType::UInt(_))
                                         );
                                         if lhs_uint && *m > 0 {
-                                            if self.proven_min_slice_lens.get(sname).is_some_and(|&ml| (*m as u64) <= ml) {
+                                            if self.facts.proven_min_slice_lens.get(sname).is_some_and(|&ml| (*m as u64) <= ml) {
                                                 return self.is_pure_select_expr(lhs, depth + 1);
                                             }
                                         }
@@ -36739,46 +36899,29 @@ impl<'a> FnEmitter<'a> {
         sw_line.push_str(" ]");
         self.emit_line(sw_line);
 
-        let before_upper = self.proven_upper_bounds.clone();
-        let before_inb = self.proven_inbounds_slices.clone();
-        let before_p1 = self.proven_plus1_slices.clone();
-        let before_vlt = self.proven_var_lt.clone();
-        let before_vint = self.proven_var_interior.clone();
-        let before_vwin = self.proven_var_window.clone();
-        let before_vconst_lt = self.proven_var_const_lt.clone();
-        let before_wuffs = self.wuffs_bce.clone();
+        let before = self.facts.clone();
 
         struct ArmOut {
             end_bb: String,
             val: Option<IrVal>,
             br_idx: usize,
-            upper: HashMap<String, HashSet<String>>,
-            inb: HashMap<String, HashSet<String>>,
-            p1: HashMap<String, HashSet<String>>,
-            wuffs: WuffsBceState,
+            facts: Facts,
         }
         let mut live_arms: Vec<ArmOut> = Vec::new();
         let mut inferred_hint = root_hint.cloned();
 
         for ((cv, blk), cbb) in cases.into_iter().zip(case_bbs.into_iter()) {
-            self.proven_upper_bounds = before_upper.clone();
-            self.proven_inbounds_slices = before_inb.clone();
-            self.proven_plus1_slices = before_p1.clone();
-            self.proven_var_lt = before_vlt.clone();
-            self.proven_var_interior = before_vint.clone();
-            self.proven_var_window = before_vwin.clone();
-            self.proven_var_const_lt = before_vconst_lt.clone();
-            self.wuffs_bce = before_wuffs.clone();
+            self.facts = before.clone();
             {
                 let t0 = std::time::Instant::now();
                 let env = FnBceEnv {
                     vars: &self.vars,
-                    consts_int: &self.mod_emit.consts_int,
+                    consts: &self.mod_emit.range_consts,
                     hir_node_types: &self.hir.node_types,
                     expr_vals: &self.expr_vals,
                     ptr_bits: self.mod_emit.tctx.target.ptr_bits(),
                 };
-                self.wuffs_bce.record_eq_const(scr_name, cv, &env);
+                self.facts.wuffs_bce.record_eq_const(scr_name, cv, &env);
                 self.mod_emit.wuffs_bce_ns += t0.elapsed().as_nanos() as u64;
             }
             self.start_bb(&cbb);
@@ -36797,23 +36940,13 @@ impl<'a> FnEmitter<'a> {
                     end_bb: self.cur_bb.clone(),
                     val: v,
                     br_idx,
-                    upper: self.proven_upper_bounds.clone(),
-                    inb: self.proven_inbounds_slices.clone(),
-                    p1: self.proven_plus1_slices.clone(),
-                    wuffs: self.wuffs_bce.clone(),
+                    facts: self.facts.clone(),
                 });
             }
         }
 
         // Default arm
-        self.proven_upper_bounds = before_upper.clone();
-        self.proven_inbounds_slices = before_inb.clone();
-        self.proven_plus1_slices = before_p1.clone();
-        self.proven_var_lt = before_vlt;
-        self.proven_var_interior = before_vint;
-        self.proven_var_window = before_vwin;
-        self.proven_var_const_lt = before_vconst_lt.clone();
-        self.wuffs_bce = before_wuffs;
+        self.facts = before.clone();
         self.start_bb(&default_bb);
         let def_val = if let Some(db) = default_blk {
             self.emit_block(db, inferred_hint.as_ref())?
@@ -36827,10 +36960,7 @@ impl<'a> FnEmitter<'a> {
                 end_bb: self.cur_bb.clone(),
                 val: def_val,
                 br_idx,
-                upper: self.proven_upper_bounds.clone(),
-                inb: self.proven_inbounds_slices.clone(),
-                p1: self.proven_plus1_slices.clone(),
-                wuffs: self.wuffs_bce.clone(),
+                facts: self.facts.clone(),
             });
         }
 
@@ -36840,21 +36970,11 @@ impl<'a> FnEmitter<'a> {
         }
 
         // Intersect proven bounds across all live arms
-        let mut m_upper = live_arms[0].upper.clone();
-        let mut m_inb = live_arms[0].inb.clone();
-        let mut m_p1 = live_arms[0].p1.clone();
-        let mut m_wuffs = live_arms[0].wuffs.clone();
+        let mut facts = live_arms[0].facts.clone();
         for arm in &live_arms[1..] {
-            m_upper = Self::intersect_bound_maps(&m_upper, &arm.upper);
-            m_inb = Self::intersect_bound_maps(&m_inb, &arm.inb);
-            m_p1 = Self::intersect_bound_maps(&m_p1, &arm.p1);
-            m_wuffs = WuffsBceState::join(&m_wuffs, &arm.wuffs);
+            facts = Facts::join(&facts, &arm.facts);
         }
-        self.proven_upper_bounds = m_upper;
-        self.proven_inbounds_slices = m_inb;
-        self.proven_plus1_slices = m_p1;
-        self.proven_var_const_lt = before_vconst_lt;
-        self.wuffs_bce = m_wuffs;
+        self.facts = facts;
 
         self.start_bb(&merge_bb);
         let all_non_void = live_arms
@@ -36930,10 +37050,7 @@ impl<'a> FnEmitter<'a> {
             then_val: Option<IrVal>,
             then_end_bb: String,
             then_live: bool,
-            then_upper: HashMap<String, HashSet<String>>,
-            then_inb: HashMap<String, HashSet<String>>,
-            then_p1: HashMap<String, HashSet<String>>,
-            then_wuffs: WuffsBceState,
+            then_facts: Facts,
             then_br_idx: usize,
             else_scope: Option<(&'a Expr, HashMap<String, usize>)>,
         }
@@ -36955,43 +37072,26 @@ impl<'a> FnEmitter<'a> {
 
             self.emit_line(format!("br i1 {}, label %{then_bb}, label %{else_bb}", cv.reg));
 
-            let before_upper = self.proven_upper_bounds.clone();
-            let before_inb = self.proven_inbounds_slices.clone();
-            let before_p1 = self.proven_plus1_slices.clone();
-            let before_vlt = self.proven_var_lt.clone();
-            let before_vint = self.proven_var_interior.clone();
-            let before_vwin = self.proven_var_window.clone();
-            let before_len_sum_ge = self.proven_len_sum_ge.clone();
-            let before_vconst_lt = self.proven_var_const_lt.clone();
-            let before_wuffs = self.wuffs_bce.clone();
+            let before = self.facts.clone();
 
             self.start_bb(&then_bb);
             self.record_proven_upper_bounds_from_cond(cur_cond);
+            self.drop_aliased_facts();
             self.wuffs_record_cond(cur_cond);
             let then_val = self.emit_block(cur_then, cur_hint.as_ref())?;
             let then_end_bb = self.cur_bb.clone();
             let then_live = !self.bb_terminated;
-            let then_upper = self.proven_upper_bounds.clone();
-            let then_inb = self.proven_inbounds_slices.clone();
-            let then_p1 = self.proven_plus1_slices.clone();
-            let then_wuffs = self.wuffs_bce.clone();
+            let then_facts = self.facts.clone();
             let then_br_idx = self.body_lines.len();
             if then_live {
                 self.emit_line(format!("br label %{merge_bb}"));
             }
 
-            self.proven_upper_bounds = before_upper;
-            self.proven_inbounds_slices = before_inb;
-            self.proven_plus1_slices = before_p1;
-            self.proven_var_lt = before_vlt;
-            self.proven_var_interior = before_vint;
-            self.proven_var_window = before_vwin;
-            self.proven_len_sum_ge = before_len_sum_ge;
-            self.proven_var_const_lt = before_vconst_lt;
-            self.wuffs_bce = before_wuffs;
+            self.facts = before;
 
             self.start_bb(&else_bb);
             self.record_proven_upper_bounds_from_negated_cond(cur_cond);
+            self.drop_aliased_facts();
             self.wuffs_record_negated_cond(cur_cond);
             let else_hint = cur_hint
                 .clone()
@@ -37009,10 +37109,7 @@ impl<'a> FnEmitter<'a> {
                         then_val,
                         then_end_bb,
                         then_live,
-                        then_upper,
-                        then_inb,
-                        then_p1,
-                        then_wuffs,
+                        then_facts,
                         then_br_idx,
                         else_scope: Some((e, saved_else_vars)),
                     });
@@ -37038,10 +37135,7 @@ impl<'a> FnEmitter<'a> {
                         then_val,
                         then_end_bb,
                         then_live,
-                        then_upper,
-                        then_inb,
-                        then_p1,
-                        then_wuffs,
+                        then_facts,
                         then_br_idx,
                         else_scope: None,
                     });
@@ -37054,10 +37148,7 @@ impl<'a> FnEmitter<'a> {
                         then_val,
                         then_end_bb,
                         then_live,
-                        then_upper,
-                        then_inb,
-                        then_p1,
-                        then_wuffs,
+                        then_facts,
                         then_br_idx,
                         else_scope: None,
                     });
@@ -37109,19 +37200,10 @@ impl<'a> FnEmitter<'a> {
 
             match (frame.then_live, else_live) {
                 (true, true) => {
-                    self.proven_upper_bounds =
-                        Self::intersect_bound_maps(&frame.then_upper, &self.proven_upper_bounds);
-                    self.proven_inbounds_slices =
-                        Self::intersect_bound_maps(&frame.then_inb, &self.proven_inbounds_slices);
-                    self.proven_plus1_slices =
-                        Self::intersect_bound_maps(&frame.then_p1, &self.proven_plus1_slices);
-                    self.wuffs_bce = WuffsBceState::join(&frame.then_wuffs, &self.wuffs_bce);
+                    self.facts = Facts::join(&frame.then_facts, &self.facts);
                 }
                 (true, false) => {
-                    self.proven_upper_bounds = frame.then_upper;
-                    self.proven_inbounds_slices = frame.then_inb;
-                    self.proven_plus1_slices = frame.then_p1;
-                    self.wuffs_bce = frame.then_wuffs;
+                    self.facts = frame.then_facts;
                 }
                 (false, true) => {}
                 (false, false) => unreachable!(),
@@ -37211,16 +37293,8 @@ impl<'a> FnEmitter<'a> {
         let merge_bb = self.next_bb("endmatch");
         let mut incoming: Vec<(String, IrVal)> = Vec::new();
         let mut arm_br_markers: Vec<usize> = Vec::new();
-        let before_upper = self.proven_upper_bounds.clone();
-        let before_inb = self.proven_inbounds_slices.clone();
-        let before_p1 = self.proven_plus1_slices.clone();
-        let before_wuffs = self.wuffs_bce.clone();
-        let mut live_arm_maps: Vec<(
-            HashMap<String, HashSet<String>>,
-            HashMap<String, HashSet<String>>,
-            HashMap<String, HashSet<String>>,
-            WuffsBceState,
-        )> = Vec::new();
+        let before = self.facts.clone();
+        let mut live_arms: Vec<Facts> = Vec::new();
 
         for (idx, arm) in arms.iter().enumerate() {
             let arm_bb = self.next_bb(&format!("arm_{idx}"));
@@ -37233,10 +37307,7 @@ impl<'a> FnEmitter<'a> {
             let matched = self.emit_pattern_test(&sv, &arm.pattern)?;
             self.emit_line(format!("br i1 {matched}, label %{arm_bb}, label %{next_bb}"));
 
-            self.proven_upper_bounds = before_upper.clone();
-            self.proven_inbounds_slices = before_inb.clone();
-            self.proven_plus1_slices = before_p1.clone();
-            self.wuffs_bce = before_wuffs.clone();
+            self.facts = before.clone();
             self.start_bb(&arm_bb);
             self.scopes.push(CodegenScope::Block {
                 aff_vars: Vec::new(),
@@ -37264,12 +37335,7 @@ impl<'a> FnEmitter<'a> {
             let stop_idx = self.scopes.len() - 1;
             if !self.bb_terminated {
                 self.emit_scope_cleanup(stop_idx);
-                live_arm_maps.push((
-                    self.proven_upper_bounds.clone(),
-                    self.proven_inbounds_slices.clone(),
-                    self.proven_plus1_slices.clone(),
-                    self.wuffs_bce.clone(),
-                ));
+                live_arms.push(self.facts.clone());
                 let br_idx = self.body_lines.len();
                 self.emit_line(format!("br label %{merge_bb}"));
                 if let Some(v) = av {
@@ -37279,28 +37345,15 @@ impl<'a> FnEmitter<'a> {
             }
             self.scopes.pop();
 
-            self.proven_upper_bounds = before_upper.clone();
-            self.proven_inbounds_slices = before_inb.clone();
-            self.proven_plus1_slices = before_p1.clone();
-            self.wuffs_bce = before_wuffs.clone();
+            self.facts = before.clone();
             self.start_bb(&next_bb);
             if idx + 1 == arms.len() {
                 self.emit_trap("non-exhaustive match", line);
             }
         }
 
-        if let Some((first_u, first_i, first_p, first_w)) = live_arm_maps.into_iter().reduce(|acc, m| {
-            (
-                Self::intersect_bound_maps(&acc.0, &m.0),
-                Self::intersect_bound_maps(&acc.1, &m.1),
-                Self::intersect_bound_maps(&acc.2, &m.2),
-                WuffsBceState::join(&acc.3, &m.3),
-            )
-        }) {
-            self.proven_upper_bounds = first_u;
-            self.proven_inbounds_slices = first_i;
-            self.proven_plus1_slices = first_p;
-            self.wuffs_bce = first_w;
+        if let Some(facts) = live_arms.into_iter().reduce(|a, b| Facts::join(&a, &b)) {
+            self.facts = facts;
         }
 
         if incoming.is_empty() {
@@ -37907,15 +37960,7 @@ impl<'a> FnEmitter<'a> {
         for mv in &red_body_mutated {
             self.invalidate_proven_bounds_for_var(mv);
         }
-        let after_loop_upper = self.proven_upper_bounds.clone();
-        let after_loop_inb = self.proven_inbounds_slices.clone();
-        let after_loop_vlt = self.proven_var_lt.clone();
-        let after_loop_vint = self.proven_var_interior.clone();
-        let after_loop_vwin = self.proven_var_window.clone();
-        let after_loop_vconst_lt = self.proven_var_const_lt.clone();
-        let after_loop_3d = self.proven_3d_idx.clone();
-        let after_loop_p1 = self.proven_plus1_slices.clone();
-        let after_loop_wuffs = self.wuffs_bce.clone();
+        let after_loop = self.facts.clone();
         let qlicm_hoisted = self.try_hoist_qlicm_in_loop_preheader(
             var,
             start_expr,
@@ -37998,15 +38043,7 @@ impl<'a> FnEmitter<'a> {
         }
 
         self.start_bb(&after_bb);
-        self.proven_upper_bounds = after_loop_upper;
-        self.proven_inbounds_slices = after_loop_inb;
-        self.proven_var_lt = after_loop_vlt;
-        self.proven_var_interior = after_loop_vint;
-        self.proven_var_window = after_loop_vwin;
-        self.proven_var_const_lt = after_loop_vconst_lt;
-        self.proven_3d_idx = after_loop_3d;
-        self.proven_plus1_slices = after_loop_p1;
-        self.wuffs_bce = after_loop_wuffs;
+        self.facts = after_loop;
         if !qlicm_hoisted.is_empty() {
             for cid in &qlicm_hoisted {
                 self.hoisted_wv_calls.remove(cid);
@@ -38366,6 +38403,7 @@ impl<'a> FnEmitter<'a> {
                     expr_vals: HashMap::new(),
                     temp_drop_trees: HashMap::new(),
                     in_contract: false,
+                    changes_held: false,
                     promises: Vec::new(),
                     is_user_main: false,
                     in_fast_math: false,
@@ -38373,20 +38411,6 @@ impl<'a> FnEmitter<'a> {
                     hoisted_region_ptrs: HashMap::new(),
                     fn_reassigned_vars: HashSet::new(),
                     fn_header_reassigned_vars: HashSet::new(),
-                    proven_upper_bounds: HashMap::new(),
-                    proven_min_slice_lens: HashMap::new(),
-            proven_const_u64: HashMap::new(),
-            proven_var_const_lt: HashMap::new(),
-            proven_sub_const: HashMap::new(),
-            proven_var_window: HashMap::new(),
-            proven_len_sum_ge: HashSet::new(),
-                    proven_inbounds_slices: HashMap::new(),
-                    proven_plus1_slices: HashMap::new(),
-                    proven_var_lt: HashMap::new(),
-                    proven_var_interior: HashMap::new(),
-                    proven_mul_vars: HashMap::new(),
-                    proven_mul3_vars: HashMap::new(),
-                    proven_3d_idx: HashMap::new(),
                     tensor_static_dims: HashMap::new(),
                     closure_ast_bindings: HashMap::new(),
                     ad_region_override: None,
@@ -38394,7 +38418,7 @@ impl<'a> FnEmitter<'a> {
                     active_qregime: QuantumRegime::DefaultDense,
                     clifford_rng_alloca: None,
                     hoisted_wv_calls: HashMap::new(),
-                    wuffs_bce: WuffsBceState::new(),
+                    facts: Facts::default(),
                     const_eval_depth: 0,
                     slice_ptr_roots: HashMap::new(),
                     slot_slice_roots: HashMap::new(),
@@ -38485,6 +38509,7 @@ impl<'a> FnEmitter<'a> {
             expr_vals: HashMap::new(),
             temp_drop_trees: HashMap::new(),
             in_contract: false,
+            changes_held: false,
             promises: Vec::new(),
             is_user_main: false,
             in_fast_math: false,
@@ -38492,20 +38517,6 @@ impl<'a> FnEmitter<'a> {
             hoisted_region_ptrs: HashMap::new(),
             fn_reassigned_vars: self.fn_reassigned_vars.clone(),
             fn_header_reassigned_vars: self.fn_header_reassigned_vars.clone(),
-            proven_upper_bounds: HashMap::new(),
-            proven_min_slice_lens: HashMap::new(),
-            proven_const_u64: HashMap::new(),
-            proven_var_const_lt: HashMap::new(),
-            proven_sub_const: HashMap::new(),
-            proven_var_window: HashMap::new(),
-            proven_len_sum_ge: HashSet::new(),
-            proven_inbounds_slices: HashMap::new(),
-            proven_plus1_slices: HashMap::new(),
-            proven_var_lt: HashMap::new(),
-            proven_var_interior: HashMap::new(),
-            proven_mul_vars: HashMap::new(),
-            proven_mul3_vars: HashMap::new(),
-            proven_3d_idx: HashMap::new(),
             tensor_static_dims: HashMap::new(),
             closure_ast_bindings: HashMap::new(),
             ad_region_override: None,
@@ -38513,7 +38524,7 @@ impl<'a> FnEmitter<'a> {
             active_qregime: QuantumRegime::DefaultDense,
             clifford_rng_alloca: None,
             hoisted_wv_calls: HashMap::new(),
-            wuffs_bce: WuffsBceState::new(),
+            facts: Facts::with_aliased(self.facts.wuffs_bce.aliased().clone()),
             const_eval_depth: 0,
             slice_ptr_roots: HashMap::new(),
             slot_slice_roots: HashMap::new(),
@@ -41191,6 +41202,7 @@ impl<'a> FnEmitter<'a> {
             expr_vals: HashMap::new(),
             temp_drop_trees: HashMap::new(),
             in_contract: false,
+            changes_held: false,
             promises: Vec::new(),
             is_user_main: false,
             in_fast_math: self.in_fast_math,
@@ -41198,20 +41210,6 @@ impl<'a> FnEmitter<'a> {
             hoisted_region_ptrs: HashMap::new(),
             fn_reassigned_vars: self.fn_reassigned_vars.clone(),
             fn_header_reassigned_vars: self.fn_header_reassigned_vars.clone(),
-            proven_upper_bounds: HashMap::new(),
-            proven_min_slice_lens: HashMap::new(),
-            proven_const_u64: HashMap::new(),
-            proven_var_const_lt: HashMap::new(),
-            proven_sub_const: HashMap::new(),
-            proven_var_window: HashMap::new(),
-            proven_len_sum_ge: HashSet::new(),
-            proven_inbounds_slices: HashMap::new(),
-            proven_plus1_slices: HashMap::new(),
-            proven_var_lt: HashMap::new(),
-            proven_var_interior: HashMap::new(),
-            proven_mul_vars: HashMap::new(),
-            proven_mul3_vars: HashMap::new(),
-            proven_3d_idx: HashMap::new(),
             tensor_static_dims: HashMap::new(),
             closure_ast_bindings: HashMap::new(),
             ad_region_override: None,
@@ -41219,7 +41217,7 @@ impl<'a> FnEmitter<'a> {
             active_qregime: QuantumRegime::DefaultDense,
             clifford_rng_alloca: None,
             hoisted_wv_calls: HashMap::new(),
-            wuffs_bce: WuffsBceState::new(),
+            facts: Facts::with_aliased(self.facts.wuffs_bce.aliased().clone()),
             const_eval_depth: 0,
             slice_ptr_roots: HashMap::new(),
             slot_slice_roots: HashMap::new(),
@@ -41314,7 +41312,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
         }
-        let mut min_sl_guards: Vec<(&String, u64)> = self
+        let mut min_sl_guards: Vec<(&String, u64)> = self.facts
             .proven_min_slice_lens
             .iter()
             .filter(|(sl, _)| {
@@ -41424,9 +41422,9 @@ impl<'a> FnEmitter<'a> {
             let mut par_mut = HashSet::new();
             WuffsBceState::collect_block_mutated_vars_no_index(body, &mut par_mut);
             // Propagate immutable proven upper bounds & product bounds into parallel worker
-            for (bvar, slices) in &self.proven_upper_bounds {
+            for (bvar, slices) in &self.facts.proven_upper_bounds {
                 if !par_mut.contains(bvar) {
-                    let entry = wfe.proven_upper_bounds.entry(bvar.clone()).or_default();
+                    let entry = wfe.facts.proven_upper_bounds.entry(bvar.clone()).or_default();
                     for sl in slices {
                         if !self.fn_header_reassigned_vars.contains(sl) {
                             entry.insert(sl.clone());
@@ -41434,29 +41432,24 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
-            for (tot, (f1, f2)) in &self.proven_mul_vars {
+            for (tot, (f1, f2)) in &self.facts.proven_mul_vars {
                 if !par_mut.contains(tot) && !par_mut.contains(f1) && !par_mut.contains(f2) {
-                    wfe.proven_mul_vars.insert(tot.clone(), (f1.clone(), f2.clone()));
+                    wfe.facts.proven_mul_vars.insert(tot.clone(), (f1.clone(), f2.clone()));
                 }
             }
-            for (tot, (f1, f2, f3)) in &self.proven_mul3_vars {
+            for (tot, (f1, f2, f3)) in &self.facts.proven_mul3_vars {
                 if !par_mut.contains(tot) && !par_mut.contains(f1) && !par_mut.contains(f2) && !par_mut.contains(f3) {
-                    wfe.proven_mul3_vars.insert(tot.clone(), (f1.clone(), f2.clone(), f3.clone()));
+                    wfe.facts.proven_mul3_vars.insert(tot.clone(), (f1.clone(), f2.clone(), f3.clone()));
                 }
             }
-            for (sl, &ml) in &self.proven_min_slice_lens {
+            for (sl, &ml) in &self.facts.proven_min_slice_lens {
                 if !par_mut.contains(sl) && !self.fn_header_reassigned_vars.contains(sl) {
-                    wfe.proven_min_slice_lens.insert(sl.clone(), ml);
+                    wfe.facts.proven_min_slice_lens.insert(sl.clone(), ml);
                 }
             }
-            for (cv, &val) in &self.proven_const_u64 {
+            for (cv, &val) in &self.facts.proven_const_u64 {
                 if !par_mut.contains(cv) && !self.fn_header_reassigned_vars.contains(cv) {
-                    wfe.proven_const_u64.insert(cv.clone(), val);
-                }
-            }
-            for (lv, &ub) in &self.proven_var_const_lt {
-                if !par_mut.contains(lv) && !self.fn_header_reassigned_vars.contains(lv) {
-                    wfe.proven_var_const_lt.insert(lv.clone(), ub);
+                    wfe.facts.proven_const_u64.insert(cv.clone(), val);
                 }
             }
             // The loop variable shadows any outer binding of the same name.
@@ -41465,18 +41458,18 @@ impl<'a> FnEmitter<'a> {
                 let mut par_excl = par_mut.clone();
                 par_excl.insert(var.to_string());
                 par_excl.extend(self.fn_header_reassigned_vars.iter().cloned());
-                wfe.wuffs_bce = self.wuffs_bce.filter_for_par_worker(&par_excl);
+                wfe.facts.wuffs_bce = self.facts.wuffs_bce.filter_for_par_worker(&par_excl);
                 if !par_mut.contains(var) {
                     if let ExprKind::Range { start: start_e, end: end_e, inclusive } = &iter.kind {
                         if let Some(loop_int_ty) = FnBceEnv::val_ty_int(&loop_ty) {
                             let env = FnBceEnv {
                                 vars: &self.vars,
-                                consts_int: &wfe.mod_emit.consts_int,
+                                consts: &wfe.mod_emit.range_consts,
                                 hir_node_types: &self.hir.node_types,
                                 expr_vals: &self.expr_vals,
                                 ptr_bits: wfe.mod_emit.tctx.target.ptr_bits(),
                             };
-                            wfe.wuffs_bce.record_for_loop(
+                            wfe.facts.wuffs_bce.record_for_loop(
                                 var,
                                 start_e,
                                 end_e,
@@ -41496,23 +41489,15 @@ impl<'a> FnEmitter<'a> {
                         _ => 0,
                     };
                     match &end_e.kind {
-                        ExprKind::Literal(Literal::Int { value: ev, .. }) if *ev > 0 => {
-                            if let Ok(ev64) = u64::try_from(*ev) {
-                                wfe.proven_var_const_lt.insert(var.to_string(), ev64);
-                            }
-                        }
                         ExprKind::Path(ep) if ep.segments.len() == 1 && !par_mut.contains(&ep.segments[0]) => {
-                            wfe.proven_var_lt.insert(var.to_string(), ep.segments[0].clone());
-                            if let Some(&c) = self.proven_const_u64.get(&ep.segments[0]) {
-                                wfe.proven_var_const_lt.insert(var.to_string(), c);
-                            }
-                            if let Some((base_b, margin_hi)) = self.proven_sub_const.get(&ep.segments[0]) {
+                            wfe.facts.proven_var_lt.entry(var.to_string()).or_default().insert(ep.segments[0].clone());
+                            if let Some((base_b, margin_hi)) = self.facts.proven_sub_const.get(&ep.segments[0]) {
                                 if !par_mut.contains(base_b) {
-                                    wfe.proven_var_lt.insert(var.to_string(), base_b.clone());
-                                    wfe.proven_var_window.insert(var.to_string(), (min_lo, base_b.clone(), *margin_hi));
+                                    wfe.facts.proven_var_lt.entry(var.to_string()).or_default().insert(base_b.clone());
+                                    wfe.facts.proven_var_window.insert(var.to_string(), (min_lo, base_b.clone(), *margin_hi));
                                 }
                             } else if min_lo > 0 {
-                                wfe.proven_var_window.insert(var.to_string(), (min_lo, ep.segments[0].clone(), 0));
+                                wfe.facts.proven_var_window.insert(var.to_string(), (min_lo, ep.segments[0].clone(), 0));
                             }
                         }
                         ExprKind::Binary { op: BinOp::Sub, lhs, rhs } => {
@@ -41520,11 +41505,11 @@ impl<'a> FnEmitter<'a> {
                                 if hp.segments.len() == 1 && !par_mut.contains(&hp.segments[0]) && *rv > 0 {
                                     let bname = &hp.segments[0];
                                     let k = *rv as u64;
-                                    let non_underflow = self.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
-                                        || self.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
+                                    let non_underflow = self.facts.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
+                                        || self.facts.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
                                     if non_underflow {
-                                        wfe.proven_var_lt.insert(var.to_string(), bname.clone());
-                                        wfe.proven_var_window.insert(var.to_string(), (min_lo, bname.clone(), k));
+                                        wfe.facts.proven_var_lt.entry(var.to_string()).or_default().insert(bname.clone());
+                                        wfe.facts.proven_var_window.insert(var.to_string(), (min_lo, bname.clone(), k));
                                     }
                                 }
                             }
@@ -41532,7 +41517,7 @@ impl<'a> FnEmitter<'a> {
                         _ => {}
                     }
                 }
-                let entry = wfe.proven_inbounds_slices.entry(var.to_string()).or_default();
+                let entry = wfe.facts.proven_inbounds_slices.entry(var.to_string()).or_default();
                 for sl in &par_plan.proven_len_slices {
                     if !par_mut.contains(sl) {
                         entry.insert(sl.clone());
@@ -41543,7 +41528,7 @@ impl<'a> FnEmitter<'a> {
                         entry.insert(sl.clone());
                     }
                 }
-                let p1_entry = wfe.proven_plus1_slices.entry(var.to_string()).or_default();
+                let p1_entry = wfe.facts.proven_plus1_slices.entry(var.to_string()).or_default();
                 for sl in &par_plan.proven_len_plus1_slices {
                     if !par_mut.contains(sl) {
                         p1_entry.insert(sl.clone());
@@ -41883,6 +41868,7 @@ impl<'a> FnEmitter<'a> {
             expr_vals: HashMap::new(),
             temp_drop_trees: HashMap::new(),
             in_contract: false,
+            changes_held: false,
             promises: Vec::new(),
             is_user_main: false,
             in_fast_math: self.in_fast_math,
@@ -41890,20 +41876,6 @@ impl<'a> FnEmitter<'a> {
             hoisted_region_ptrs: HashMap::new(),
             fn_reassigned_vars: self.fn_reassigned_vars.clone(),
             fn_header_reassigned_vars: self.fn_header_reassigned_vars.clone(),
-            proven_upper_bounds: HashMap::new(),
-            proven_min_slice_lens: HashMap::new(),
-            proven_const_u64: HashMap::new(),
-            proven_var_const_lt: HashMap::new(),
-            proven_sub_const: HashMap::new(),
-            proven_var_window: HashMap::new(),
-            proven_len_sum_ge: HashSet::new(),
-            proven_inbounds_slices: HashMap::new(),
-            proven_plus1_slices: HashMap::new(),
-            proven_var_lt: HashMap::new(),
-            proven_var_interior: HashMap::new(),
-            proven_mul_vars: HashMap::new(),
-            proven_mul3_vars: HashMap::new(),
-            proven_3d_idx: HashMap::new(),
             tensor_static_dims: HashMap::new(),
             closure_ast_bindings: HashMap::new(),
             ad_region_override: None,
@@ -41911,7 +41883,7 @@ impl<'a> FnEmitter<'a> {
             active_qregime: QuantumRegime::DefaultDense,
             clifford_rng_alloca: None,
             hoisted_wv_calls: HashMap::new(),
-            wuffs_bce: WuffsBceState::new(),
+            facts: Facts::with_aliased(self.facts.wuffs_bce.aliased().clone()),
             const_eval_depth: 0,
             slice_ptr_roots: HashMap::new(),
             slot_slice_roots: HashMap::new(),
@@ -41994,6 +41966,7 @@ impl<'a> FnEmitter<'a> {
             expr_vals: HashMap::new(),
             temp_drop_trees: HashMap::new(),
             in_contract: false,
+            changes_held: false,
             promises: Vec::new(),
             is_user_main: false,
             in_fast_math: self.in_fast_math,
@@ -42001,20 +41974,6 @@ impl<'a> FnEmitter<'a> {
             hoisted_region_ptrs: HashMap::new(),
             fn_reassigned_vars: self.fn_reassigned_vars.clone(),
             fn_header_reassigned_vars: self.fn_header_reassigned_vars.clone(),
-            proven_upper_bounds: HashMap::new(),
-            proven_min_slice_lens: HashMap::new(),
-            proven_const_u64: HashMap::new(),
-            proven_var_const_lt: HashMap::new(),
-            proven_sub_const: HashMap::new(),
-            proven_var_window: HashMap::new(),
-            proven_len_sum_ge: HashSet::new(),
-            proven_inbounds_slices: HashMap::new(),
-            proven_plus1_slices: HashMap::new(),
-            proven_var_lt: HashMap::new(),
-            proven_var_interior: HashMap::new(),
-            proven_mul_vars: HashMap::new(),
-            proven_mul3_vars: HashMap::new(),
-            proven_3d_idx: HashMap::new(),
             tensor_static_dims: HashMap::new(),
             closure_ast_bindings: HashMap::new(),
             ad_region_override: None,
@@ -42022,7 +41981,7 @@ impl<'a> FnEmitter<'a> {
             active_qregime: QuantumRegime::DefaultDense,
             clifford_rng_alloca: None,
             hoisted_wv_calls: HashMap::new(),
-            wuffs_bce: WuffsBceState::new(),
+            facts: Facts::with_aliased(self.facts.wuffs_bce.aliased().clone()),
             const_eval_depth: 0,
             slice_ptr_roots: HashMap::new(),
             slot_slice_roots: HashMap::new(),
@@ -42143,9 +42102,9 @@ impl<'a> FnEmitter<'a> {
             let mut par_mut = HashSet::new();
             WuffsBceState::collect_block_mutated_vars_no_index(body, &mut par_mut);
             // Propagate immutable proven upper bounds & product bounds into parallel worker
-            for (bvar, slices) in &self.proven_upper_bounds {
+            for (bvar, slices) in &self.facts.proven_upper_bounds {
                 if !par_mut.contains(bvar) {
-                    let entry = wfe.proven_upper_bounds.entry(bvar.clone()).or_default();
+                    let entry = wfe.facts.proven_upper_bounds.entry(bvar.clone()).or_default();
                     for sl in slices {
                         if !self.fn_header_reassigned_vars.contains(sl) {
                             entry.insert(sl.clone());
@@ -42153,29 +42112,24 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
-            for (tot, (f1, f2)) in &self.proven_mul_vars {
+            for (tot, (f1, f2)) in &self.facts.proven_mul_vars {
                 if !par_mut.contains(tot) && !par_mut.contains(f1) && !par_mut.contains(f2) {
-                    wfe.proven_mul_vars.insert(tot.clone(), (f1.clone(), f2.clone()));
+                    wfe.facts.proven_mul_vars.insert(tot.clone(), (f1.clone(), f2.clone()));
                 }
             }
-            for (tot, (f1, f2, f3)) in &self.proven_mul3_vars {
+            for (tot, (f1, f2, f3)) in &self.facts.proven_mul3_vars {
                 if !par_mut.contains(tot) && !par_mut.contains(f1) && !par_mut.contains(f2) && !par_mut.contains(f3) {
-                    wfe.proven_mul3_vars.insert(tot.clone(), (f1.clone(), f2.clone(), f3.clone()));
+                    wfe.facts.proven_mul3_vars.insert(tot.clone(), (f1.clone(), f2.clone(), f3.clone()));
                 }
             }
-            for (sl, &ml) in &self.proven_min_slice_lens {
+            for (sl, &ml) in &self.facts.proven_min_slice_lens {
                 if !par_mut.contains(sl) && !self.fn_header_reassigned_vars.contains(sl) {
-                    wfe.proven_min_slice_lens.insert(sl.clone(), ml);
+                    wfe.facts.proven_min_slice_lens.insert(sl.clone(), ml);
                 }
             }
-            for (cv, &val) in &self.proven_const_u64 {
+            for (cv, &val) in &self.facts.proven_const_u64 {
                 if !par_mut.contains(cv) && !self.fn_header_reassigned_vars.contains(cv) {
-                    wfe.proven_const_u64.insert(cv.clone(), val);
-                }
-            }
-            for (lv, &ub) in &self.proven_var_const_lt {
-                if !par_mut.contains(lv) && !self.fn_header_reassigned_vars.contains(lv) {
-                    wfe.proven_var_const_lt.insert(lv.clone(), ub);
+                    wfe.facts.proven_const_u64.insert(cv.clone(), val);
                 }
             }
             // The loop variable shadows any outer binding of the same name.
@@ -42184,18 +42138,18 @@ impl<'a> FnEmitter<'a> {
                 let mut par_excl = par_mut.clone();
                 par_excl.insert(var.to_string());
                 par_excl.extend(self.fn_header_reassigned_vars.iter().cloned());
-                wfe.wuffs_bce = self.wuffs_bce.filter_for_par_worker(&par_excl);
+                wfe.facts.wuffs_bce = self.facts.wuffs_bce.filter_for_par_worker(&par_excl);
                 if !par_mut.contains(var) {
                     if let ExprKind::Range { start: start_e, end: end_e, inclusive } = &iter.kind {
                         if let Some(loop_int_ty) = FnBceEnv::val_ty_int(&loop_ty) {
                             let env = FnBceEnv {
                                 vars: &self.vars,
-                                consts_int: &wfe.mod_emit.consts_int,
+                                consts: &wfe.mod_emit.range_consts,
                                 hir_node_types: &self.hir.node_types,
                                 expr_vals: &self.expr_vals,
                                 ptr_bits: wfe.mod_emit.tctx.target.ptr_bits(),
                             };
-                            wfe.wuffs_bce.record_for_loop(
+                            wfe.facts.wuffs_bce.record_for_loop(
                                 var,
                                 start_e,
                                 end_e,
@@ -42215,23 +42169,15 @@ impl<'a> FnEmitter<'a> {
                         _ => 0,
                     };
                     match &end_e.kind {
-                        ExprKind::Literal(Literal::Int { value: ev, .. }) if *ev > 0 => {
-                            if let Ok(ev64) = u64::try_from(*ev) {
-                                wfe.proven_var_const_lt.insert(var.to_string(), ev64);
-                            }
-                        }
                         ExprKind::Path(ep) if ep.segments.len() == 1 && !par_mut.contains(&ep.segments[0]) => {
-                            wfe.proven_var_lt.insert(var.to_string(), ep.segments[0].clone());
-                            if let Some(&c) = self.proven_const_u64.get(&ep.segments[0]) {
-                                wfe.proven_var_const_lt.insert(var.to_string(), c);
-                            }
-                            if let Some((base_b, margin_hi)) = self.proven_sub_const.get(&ep.segments[0]) {
+                            wfe.facts.proven_var_lt.entry(var.to_string()).or_default().insert(ep.segments[0].clone());
+                            if let Some((base_b, margin_hi)) = self.facts.proven_sub_const.get(&ep.segments[0]) {
                                 if !par_mut.contains(base_b) {
-                                    wfe.proven_var_lt.insert(var.to_string(), base_b.clone());
-                                    wfe.proven_var_window.insert(var.to_string(), (min_lo, base_b.clone(), *margin_hi));
+                                    wfe.facts.proven_var_lt.entry(var.to_string()).or_default().insert(base_b.clone());
+                                    wfe.facts.proven_var_window.insert(var.to_string(), (min_lo, base_b.clone(), *margin_hi));
                                 }
                             } else if min_lo > 0 {
-                                wfe.proven_var_window.insert(var.to_string(), (min_lo, ep.segments[0].clone(), 0));
+                                wfe.facts.proven_var_window.insert(var.to_string(), (min_lo, ep.segments[0].clone(), 0));
                             }
                         }
                         ExprKind::Binary { op: BinOp::Sub, lhs, rhs } => {
@@ -42239,11 +42185,11 @@ impl<'a> FnEmitter<'a> {
                                 if hp.segments.len() == 1 && !par_mut.contains(&hp.segments[0]) && *rv > 0 {
                                     let bname = &hp.segments[0];
                                     let k = *rv as u64;
-                                    let non_underflow = self.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
-                                        || self.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
+                                    let non_underflow = self.facts.proven_const_u64.get(bname).is_some_and(|&v| v >= k)
+                                        || self.facts.proven_min_slice_lens.get(bname).is_some_and(|&v| v >= k);
                                     if non_underflow {
-                                        wfe.proven_var_lt.insert(var.to_string(), bname.clone());
-                                        wfe.proven_var_window.insert(var.to_string(), (min_lo, bname.clone(), k));
+                                        wfe.facts.proven_var_lt.entry(var.to_string()).or_default().insert(bname.clone());
+                                        wfe.facts.proven_var_window.insert(var.to_string(), (min_lo, bname.clone(), k));
                                     }
                                 }
                             }
@@ -42251,7 +42197,7 @@ impl<'a> FnEmitter<'a> {
                         _ => {}
                     }
                 }
-                let entry = wfe.proven_inbounds_slices.entry(var.to_string()).or_default();
+                let entry = wfe.facts.proven_inbounds_slices.entry(var.to_string()).or_default();
                 for sl in &par_plan.proven_len_slices {
                     if !par_mut.contains(sl) {
                         entry.insert(sl.clone());
@@ -42262,7 +42208,7 @@ impl<'a> FnEmitter<'a> {
                         entry.insert(sl.clone());
                     }
                 }
-                let p1_entry = wfe.proven_plus1_slices.entry(var.to_string()).or_default();
+                let p1_entry = wfe.facts.proven_plus1_slices.entry(var.to_string()).or_default();
                 for sl in &par_plan.proven_len_plus1_slices {
                     if !par_mut.contains(sl) {
                         p1_entry.insert(sl.clone());
@@ -42325,7 +42271,7 @@ impl<'a> FnEmitter<'a> {
                 break_bb: after_bb.clone(),
                 aff_vars: Vec::new(),
             });
-            wfe.bind_var(var.to_string(), user_var_slot, loop_ty.clone(), None);
+            wfe.bind_loop_var(var.to_string(), user_var_slot, loop_ty.clone(), None);
             let bval = wfe.emit_block(body, Some(&acc_ty))?;
             if let Some(stk) = wfe.vars.get_mut(var) {
                 stk.pop();
@@ -44133,6 +44079,7 @@ mod emit_simd_slice_tests {
             expr_vals: HashMap::new(),
             temp_drop_trees: HashMap::new(),
             in_contract: false,
+            changes_held: false,
             promises: Vec::new(),
             is_user_main: false,
             in_fast_math: false,
@@ -44140,20 +44087,6 @@ mod emit_simd_slice_tests {
             hoisted_region_ptrs: HashMap::new(),
             fn_reassigned_vars: HashSet::new(),
             fn_header_reassigned_vars: HashSet::new(),
-            proven_upper_bounds: HashMap::new(),
-            proven_min_slice_lens: HashMap::new(),
-            proven_const_u64: HashMap::new(),
-            proven_var_const_lt: HashMap::new(),
-            proven_sub_const: HashMap::new(),
-            proven_var_window: HashMap::new(),
-            proven_len_sum_ge: HashSet::new(),
-            proven_inbounds_slices: HashMap::new(),
-            proven_plus1_slices: HashMap::new(),
-            proven_var_lt: HashMap::new(),
-            proven_var_interior: HashMap::new(),
-            proven_mul_vars: HashMap::new(),
-            proven_mul3_vars: HashMap::new(),
-            proven_3d_idx: HashMap::new(),
             tensor_static_dims: HashMap::new(),
             closure_ast_bindings: HashMap::new(),
             ad_region_override: None,
@@ -44161,7 +44094,7 @@ mod emit_simd_slice_tests {
             active_qregime: QuantumRegime::DefaultDense,
             clifford_rng_alloca: None,
             hoisted_wv_calls: HashMap::new(),
-            wuffs_bce: WuffsBceState::new(),
+            facts: Facts::default(),
             const_eval_depth: 0,
             slice_ptr_roots: HashMap::new(),
             slot_slice_roots: HashMap::new(),
