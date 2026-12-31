@@ -12,10 +12,16 @@
 //! - Any variable reassignment, shadowing, or `&mut` borrow immediately
 //!   invalidates all intervals, difference constraints, and sum bounds referencing
 //!   that variable.
+//! - Every fact is about what the machine computes, not about the maths on paper:
+//!   a value stored in a type it doesn't fit, two operands of different types, or a
+//!   type wider than 64 bits gives no fact (`same_math`, `fits`).
+//! - A variable that something else can write to (`let p = &mut x`) never has a fact
+//!   (`aliased`), because the write doesn't name it.
 //! - Control-flow joins (`if`/`else`, `match`, `switch`, short-circuit `&&`/`||`)
 //!   conservatively compute interval hulls and relation intersections.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use phase_ast::{
     AssignOp, BinOp, Block, ElseBranch, Expr, ExprKind, Literal, Pattern, PatternKind, Stmt,
@@ -52,6 +58,11 @@ impl IntTypeInfo {
         }
     }
 
+    /// Ranges are kept in `i128`, which can't hold every `u128`, so wider types get none.
+    fn tracked(self) -> bool {
+        self.bits != 0 && self.bits <= 64
+    }
+
     pub(crate) fn full_interval(self) -> Interval {
         Interval {
             lo: self.min_val(),
@@ -76,6 +87,39 @@ pub(crate) trait BceEnv {
     }
 }
 
+/// The scope just after `let name = ..`: `name` has its new type, everything else is as before.
+struct Rebound<'a> {
+    env: &'a dyn BceEnv,
+    name: &'a str,
+    ty: Option<IntTypeInfo>,
+}
+
+impl BceEnv for Rebound<'_> {
+    fn var_int_type(&self, name: &str) -> Option<IntTypeInfo> {
+        if name == self.name {
+            self.ty
+        } else {
+            self.env.var_int_type(name)
+        }
+    }
+    fn const_int_val(&self, name: &str) -> Option<i128> {
+        if name == self.name {
+            None
+        } else {
+            self.env.const_int_val(name)
+        }
+    }
+    fn expr_int_type(&self, expr: &Expr) -> Option<IntTypeInfo> {
+        self.env.expr_int_type(expr)
+    }
+    fn ptr_bits(&self) -> u16 {
+        self.env.ptr_bits()
+    }
+    fn is_slice_len_receiver(&self, name: &str) -> bool {
+        name != self.name && self.env.is_slice_len_receiver(name)
+    }
+}
+
 /// Closed mathematical integer interval `[lo, hi]` with `lo <= hi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Interval {
@@ -86,6 +130,11 @@ pub(crate) struct Interval {
 impl Interval {
     pub(crate) fn exact(v: i128) -> Self {
         Self { lo: v, hi: v }
+    }
+
+    /// Is every value in the range a value of `ty`? If not, storing it changes it.
+    fn fits(self, ty: IntTypeInfo) -> bool {
+        ty.tracked() && self.lo >= ty.min_val() && self.hi <= ty.max_val()
     }
 
     pub(crate) fn intersect(self, other: Self) -> Option<Self> {
@@ -156,14 +205,114 @@ pub(crate) struct WuffsBceState {
     sum_bounds: Vec<SumBound>,
     /// Scalar variables proven `0 <= v <= max_slice_len` (`isize::MAX`).
     bounded_by_slice: BTreeSet<String>,
+    /// Variables of this function that can be written without being named, see
+    /// [`names_written_through_borrows`]. No fact about one is ever kept.
+    aliased: Arc<HashSet<String>>,
+}
+
+/// How the walk over "what does this change" looks at a place and at a method.
+#[derive(Clone, Copy)]
+struct Look {
+    /// `s[i] = x` counts as a change of `s`.
+    peel_index: bool,
+    /// Methods on numbers don't change the number. Loops don't use this yet: they forget more.
+    number_methods_read: bool,
+}
+
+impl Look {
+    const NAMES: Self = Self { peel_index: false, number_methods_read: false };
+    const THROUGH_INDEX: Self = Self { peel_index: true, number_methods_read: false };
 }
 
 const MAX_DIFF_HOPS: usize = 6;
 const MAX_SUM_BOUNDS: usize = 128;
 
 impl WuffsBceState {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// No facts yet, for a function where `aliased` can change behind their names.
+    pub(crate) fn with_aliased(aliased: Arc<HashSet<String>>) -> Self {
+        Self {
+            aliased,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn aliased(&self) -> &Arc<HashSet<String>> {
+        &self.aliased
+    }
+
+    pub(crate) fn set_aliased(&mut self, aliased: Arc<HashSet<String>>) {
+        self.aliased = aliased;
+    }
+
+    /// Does the machine see the same two numbers as the maths does? It gives both sides the
+    /// left one's type, so a right side that doesn't fit is cut down before the operation.
+    /// Comparing a signed with an unsigned number is the exception: that one is exact.
+    pub(crate) fn same_math(&self, op: BinOp, lhs: &Expr, rhs: &Expr, env: &dyn BceEnv) -> bool {
+        let own_type = |e: &Expr| {
+            if Self::is_literal(e) {
+                None
+            } else if Self::extract_slice_len_name(e, env).is_some() {
+                Some(Self::usize_type(env.ptr_bits()))
+            } else {
+                env.expr_int_type(e)
+                    .or_else(|| Self::extract_ident(e).and_then(|n| env.var_int_type(n)))
+            }
+        };
+        let (lt, rt) = (own_type(lhs), own_type(rhs));
+        if let (Some(l), Some(r)) = (lt, rt) {
+            if !l.tracked() || !r.tracked() {
+                return false;
+            }
+            let compares = matches!(
+                op,
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Neq
+            );
+            if l == r || (compares && l.signed != r.signed) {
+                return true;
+            }
+        }
+        let Some(ty) = lt.or(rt) else {
+            return Self::is_literal(lhs) && Self::is_literal(rhs);
+        };
+        [lhs, rhs].into_iter().all(|e| {
+            self.eval_interval(e, env).is_some_and(|iv| iv.fits(ty))
+        })
+    }
+
+    /// Does a variable of type `ty` hold exactly the number `init` stands for?
+    /// Every step inside `init` has to keep to the maths too, because the callers go on to read it.
+    pub(crate) fn stored_exactly(&self, init: &Expr, ty: IntTypeInfo, env: &dyn BceEnv) -> bool {
+        let mut exact = self.eval_interval(init, env).is_some_and(|iv| iv.fits(ty));
+        visit_exprs(init, &mut |e| {
+            if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
+                exact = exact && self.same_math(*op, lhs, rhs, env);
+            }
+        });
+        exact
+    }
+
+    /// Does a list made with this size have exactly that many places? A size wider than a pointer
+    /// is cut down first. One below zero asks for more memory than there is and stops.
+    pub(crate) fn is_list_len(&self, size: &Expr, env: &dyn BceEnv) -> bool {
+        self.eval_interval(size, env).is_some_and(|iv| iv.fits(Self::usize_type(env.ptr_bits())))
+            || env.expr_int_type(size).is_some_and(|t| t.signed && t.bits <= env.ptr_bits())
+    }
+
+    /// A number with no type of its own (`5`, not `5u8`): it takes the type of the other side.
+    fn is_literal(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Int { suffix: None, .. }) => true,
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => Self::is_literal(inner),
+            _ => false,
+        }
     }
 
     #[inline]
@@ -215,7 +364,7 @@ impl WuffsBceState {
 
     /// Conservative lattice join of two control-flow paths (`then` and `else`).
     pub(crate) fn join(a: &Self, b: &Self) -> Self {
-        let mut out = Self::new();
+        let mut out = Self::with_aliased(a.aliased.clone());
 
         for (k, ia) in &a.intervals {
             if let Some(ib) = b.intervals.get(k) {
@@ -282,7 +431,7 @@ impl WuffsBceState {
     }
 
     fn add_diff_le(&mut self, x: Atom, y: Atom, c: i128) {
-        if x == y {
+        if x == y || self.aliased.contains(x.var_name()) || self.aliased.contains(y.var_name()) {
             return;
         }
         let entry = self.diff_le.entry(x.clone()).or_default();
@@ -312,6 +461,11 @@ impl WuffsBceState {
     }
 
     fn add_sum_bound(&mut self, a: String, b: String, offset: i128, target: SumTarget) {
+        let target_aliased =
+            matches!(&target, SumTarget::Atom(t) if self.aliased.contains(t.var_name()));
+        if target_aliased || self.aliased.contains(&a) || self.aliased.contains(&b) {
+            return;
+        }
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         if let Some(existing) = self
             .sum_bounds
@@ -334,35 +488,45 @@ impl WuffsBceState {
     }
 
     fn tighten_interval(&mut self, name: &str, iv: Interval, env: &dyn BceEnv) {
+        let Some(ty) = env.var_int_type(name).filter(|t| t.tracked()) else {
+            return;
+        };
+        if self.aliased.contains(name) {
+            return;
+        }
         let base = self
             .intervals
             .get(name)
             .copied()
-            .or_else(|| env.var_int_type(name).map(IntTypeInfo::full_interval));
-        let next = match base {
-            Some(b) => match b.intersect(iv) {
-                Some(inter) => inter,
-                None => return,
-            },
-            None => iv,
+            .unwrap_or_else(|| ty.full_interval());
+        let Some(next) = base.intersect(iv) else {
+            return;
         };
-        let prev_lo = base.map(|b| b.lo);
         if next.lo >= 0 && next.hi <= Self::max_slice_len(env.ptr_bits()) {
             self.bounded_by_slice.insert(name.to_string());
         }
         self.intervals.insert(name.to_string(), next);
-        if prev_lo.is_none_or(|p| next.lo > p) {
+        if next.lo > base.lo {
             self.propagate_lower_bound_from(Atom::Var(name.to_string()), next.lo, env);
         }
     }
 
     fn tighten_slice_min_len(&mut self, slice: &str, min_len: u64) -> bool {
+        if self.aliased.contains(slice) {
+            return false;
+        }
         let entry = self.slice_min_len.entry(slice.to_string()).or_insert(0);
         if min_len > *entry {
             *entry = min_len;
             true
         } else {
             false
+        }
+    }
+
+    fn set_slice_exact_len(&mut self, slice: &str, len: u64) {
+        if !self.aliased.contains(slice) {
+            self.slice_exact_len.insert(slice.to_string(), len);
         }
     }
 
@@ -481,7 +645,7 @@ impl WuffsBceState {
 
     /// Returns `true` if `var` is proven `0 <= var <= isize::MAX` (slice-bounded).
     fn is_var_slice_bounded(&self, name: &str, env: &dyn BceEnv) -> bool {
-        if self.bounded_by_slice.contains(name) {
+        if self.bounded_by_slice.contains(name) && !self.aliased.contains(name) {
             return true;
         }
         if let Some(iv) = self.var_interval(name, env) {
@@ -497,13 +661,13 @@ impl WuffsBceState {
         if let Some(c) = env.const_int_val(name) {
             return Some(Interval::exact(c));
         }
-        let ty_iv = env.var_int_type(name).map(IntTypeInfo::full_interval);
-        match (self.intervals.get(name).copied(), ty_iv) {
-            (Some(a), Some(b)) => a.intersect(b).or(Some(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        let full = env.var_int_type(name).filter(|t| t.tracked())?.full_interval();
+        Some(
+            self.intervals
+                .get(name)
+                .and_then(|iv| iv.intersect(full))
+                .unwrap_or(full),
+        )
     }
 
     /// Extract receiver name from `s.len` or `s.len()` ONLY when `env` confirms
@@ -599,8 +763,13 @@ impl WuffsBceState {
     /// Every arithmetic op checks overflow/underflow against the expression's bit width
     /// and falls back to the full type range on any wraparound risk.
     pub(crate) fn eval_interval(&self, expr: &Expr, env: &dyn BceEnv) -> Option<Interval> {
+        if !Self::is_literal(expr) && env.expr_int_type(expr).is_some_and(|t| !t.tracked()) {
+            return None;
+        }
         match &expr.kind {
-            ExprKind::Literal(Literal::Int { value, .. }) => Some(Interval::exact(*value as i128)),
+            ExprKind::Literal(Literal::Int { value, .. }) => {
+                i128::try_from(*value).ok().map(Interval::exact)
+            }
             ExprKind::Path(p) if p.segments.len() == 1 => self.var_interval(&p.segments[0], env),
             ExprKind::FieldAccess { .. } | ExprKind::Call { .. } => {
                 if let Some(sname) = Self::extract_slice_len_name(expr, env) {
@@ -646,10 +815,26 @@ impl WuffsBceState {
                     env.expr_int_type(lhs)
                         .or_else(|| env.expr_int_type(rhs))
                 })?;
+                // Both sides are worked out in the left one's type (a literal takes the other's).
+                // One that doesn't fit is cut down first, so its range says nothing.
+                let sides_ty = if Self::is_literal(lhs) {
+                    env.expr_int_type(rhs)
+                } else {
+                    env.expr_int_type(lhs)
+                }
+                .unwrap_or(ty);
+                if !ty.tracked() || !sides_ty.tracked() {
+                    return None;
+                }
+                let lhs_iv = self.eval_interval(lhs, env).unwrap_or(sides_ty.full_interval());
+                let rhs_iv = self.eval_interval(rhs, env).unwrap_or(sides_ty.full_interval());
+                if !lhs_iv.fits(sides_ty) || !rhs_iv.fits(sides_ty) {
+                    return Some(ty.full_interval());
+                }
                 match op {
                     BinOp::BitAnd => {
-                        let li = self.eval_interval(lhs, env);
-                        let ri = self.eval_interval(rhs, env);
+                        let li = Some(lhs_iv);
+                        let ri = Some(rhs_iv);
                         let mut hi: Option<i128> = None;
                         if let Some(l) = li {
                             if l.lo >= 0 {
@@ -670,8 +855,8 @@ impl WuffsBceState {
                         Some(ty.full_interval())
                     }
                     BinOp::BitOr => {
-                        let li = self.eval_interval(lhs, env)?;
-                        let ri = self.eval_interval(rhs, env)?;
+                        let li = lhs_iv;
+                        let ri = rhs_iv;
                         if li.lo >= 0 && ri.lo >= 0 {
                             let combined = (li.hi as u128) | (ri.hi as u128);
                             let hi_mask = if combined == 0 {
@@ -692,9 +877,9 @@ impl WuffsBceState {
                         Some(ty.full_interval())
                     }
                     BinOp::Shr => {
-                        let li = self.eval_interval(lhs, env)?;
-                        let s = Self::extract_const_i128(rhs, env)?;
-                        if li.lo >= 0 && s >= 0 && s < i128::from(ty.bits) {
+                        let li = lhs_iv;
+                        let s = rhs_iv.lo;
+                        if li.lo >= 0 && s == rhs_iv.hi && s >= 0 && s < i128::from(ty.bits) {
                             let sh = s as u32;
                             return Some(Interval {
                                 lo: li.lo >> sh,
@@ -704,9 +889,9 @@ impl WuffsBceState {
                         Some(ty.full_interval())
                     }
                     BinOp::Shl => {
-                        let li = self.eval_interval(lhs, env)?;
-                        let s = Self::extract_const_i128(rhs, env)?;
-                        if li.lo >= 0 && s >= 0 && s < i128::from(ty.bits) {
+                        let li = lhs_iv;
+                        let s = rhs_iv.lo;
+                        if li.lo >= 0 && s == rhs_iv.hi && s >= 0 && s < i128::from(ty.bits) {
                             let sh = s as u32;
                             if let (Some(lo), Some(hi)) =
                                 (li.lo.checked_shl(sh), li.hi.checked_shl(sh))
@@ -719,8 +904,8 @@ impl WuffsBceState {
                         Some(ty.full_interval())
                     }
                     BinOp::Add => {
-                        let li = self.eval_interval(lhs, env)?;
-                        let ri = self.eval_interval(rhs, env)?;
+                        let li = lhs_iv;
+                        let ri = rhs_iv;
                         if let (Some(lo), Some(hi)) = (li.lo.checked_add(ri.lo), li.hi.checked_add(ri.hi)) {
                             if lo >= ty.min_val() && hi <= ty.max_val() {
                                 return Some(Interval { lo, hi });
@@ -729,8 +914,8 @@ impl WuffsBceState {
                         Some(ty.full_interval())
                     }
                     BinOp::Sub => {
-                        let li = self.eval_interval(lhs, env)?;
-                        let ri = self.eval_interval(rhs, env)?;
+                        let li = lhs_iv;
+                        let ri = rhs_iv;
                         if let (Some(lo), Some(hi)) = (li.lo.checked_sub(ri.hi), li.hi.checked_sub(ri.lo)) {
                             if lo >= ty.min_val() && hi <= ty.max_val() {
                                 return Some(Interval { lo, hi });
@@ -739,8 +924,8 @@ impl WuffsBceState {
                         Some(ty.full_interval())
                     }
                     BinOp::Mul => {
-                        let li = self.eval_interval(lhs, env)?;
-                        let ri = self.eval_interval(rhs, env)?;
+                        let li = lhs_iv;
+                        let ri = rhs_iv;
                         if li.lo >= 0 && ri.lo >= 0 {
                             if let (Some(lo), Some(hi)) =
                                 (li.lo.checked_mul(ri.lo), li.hi.checked_mul(ri.hi))
@@ -753,8 +938,8 @@ impl WuffsBceState {
                         Some(ty.full_interval())
                     }
                     BinOp::Div => {
-                        let li = self.eval_interval(lhs, env)?;
-                        let ri = self.eval_interval(rhs, env)?;
+                        let li = lhs_iv;
+                        let ri = rhs_iv;
                         if li.lo >= 0 && ri.lo >= 1 && ri.hi >= 1 {
                             return Some(Interval {
                                 lo: li.lo / ri.hi,
@@ -765,8 +950,8 @@ impl WuffsBceState {
                     }
                     BinOp::Rem => {
                         // Phase traps on division/modulo by zero prior to returning a value.
-                        let li = self.eval_interval(lhs, env)?;
-                        let ri = self.eval_interval(rhs, env)?;
+                        let li = lhs_iv;
+                        let ri = rhs_iv;
                         if li.lo >= 0 && ri.lo >= 0 && ri.hi >= 1 {
                             return Some(Interval {
                                 lo: 0,
@@ -1003,6 +1188,9 @@ impl WuffsBceState {
         env: &dyn BceEnv,
         from_contract: bool,
     ) {
+        if !self.same_math(op, lhs, rhs, env) {
+            return;
+        }
         match op {
             BinOp::Lt => self.record_le_expr(lhs, rhs, -1, env, from_contract),
             BinOp::Le => self.record_le_expr(lhs, rhs, 0, env, from_contract),
@@ -1025,14 +1213,14 @@ impl WuffsBceState {
                         if self.tighten_slice_min_len(sl, c as u64) {
                             self.propagate_lower_bound_from(Atom::SliceLen(sl.to_string()), c, env);
                         }
-                        self.slice_exact_len.insert(sl.to_string(), c as u64);
+                        self.set_slice_exact_len(sl, c as u64);
                     }
                 } else if let (Some(c), Some(sl)) = (Self::extract_const_i128(lhs, env), Self::extract_slice_len_name(rhs, env)) {
                     if c >= 0 && c <= u64::MAX as i128 {
                         if self.tighten_slice_min_len(sl, c as u64) {
                             self.propagate_lower_bound_from(Atom::SliceLen(sl.to_string()), c, env);
                         }
-                        self.slice_exact_len.insert(sl.to_string(), c as u64);
+                        self.set_slice_exact_len(sl, c as u64);
                     }
                 }
             }
@@ -1091,7 +1279,7 @@ impl WuffsBceState {
             return Some(Atom::SliceLen(sl.to_string()));
         }
         if let Some(v) = Self::extract_ident(expr) {
-            if env.const_int_val(v).is_none() {
+            if env.const_int_val(v).is_none() && env.var_int_type(v).is_some_and(|t| t.tracked()) {
                 return Some(Atom::Var(v.to_string()));
             }
         }
@@ -1114,6 +1302,9 @@ impl WuffsBceState {
         else {
             return None;
         };
+        if !self.same_math(BinOp::Add, lhs, rhs, env) {
+            return None;
+        }
         let (v, k) = if let (Some(v), Some(k)) =
             (Self::extract_ident(lhs), Self::extract_const_i128(rhs, env))
         {
@@ -1163,6 +1354,9 @@ impl WuffsBceState {
         else {
             return None;
         };
+        if !self.same_math(BinOp::Add, lhs, rhs, env) {
+            return None;
+        }
         let ty = self.expr_type_or_usize(expr, env);
 
         let vars_safe = |a: &str, b: &str, k: i128| -> bool {
@@ -1237,7 +1431,7 @@ impl WuffsBceState {
             } = &lhs.kind
             {
                 if let (Some(a), Some(b)) = (Self::extract_ident(ll), Self::extract_ident(lr)) {
-                    if vars_safe(a, b, k) {
+                    if self.same_math(BinOp::Add, ll, lr, env) && vars_safe(a, b, k) {
                         return Some((a.to_string(), b.to_string(), k));
                     }
                 }
@@ -1251,7 +1445,7 @@ impl WuffsBceState {
             } = &rhs.kind
             {
                 if let (Some(a), Some(b)) = (Self::extract_ident(rl), Self::extract_ident(rr)) {
-                    if vars_safe(a, b, k) {
+                    if self.same_math(BinOp::Add, rl, rr, env) && vars_safe(a, b, k) {
                         return Some((a.to_string(), b.to_string(), k));
                     }
                 }
@@ -1486,12 +1680,19 @@ impl WuffsBceState {
         }
     }
 
-    /// Record a `let name = init` binding. Evaluates `init` BEFORE invalidating `name`
-    /// so variable shadowing like `let x = x + 1` is handled soundly.
-    pub(crate) fn record_let(&mut self, name: &str, init: &Expr, env: &dyn BceEnv) {
+    /// Record a `let name = init` binding, where `ty` is the new variable's integer type.
+    /// `env` is the scope BEFORE the binding, because that is where `init` is worked out:
+    /// in `let x: u8 = (x >> 4) as u8` the `x` on the right is the old one, with the old type.
+    pub(crate) fn record_let(
+        &mut self,
+        name: &str,
+        ty: Option<IntTypeInfo>,
+        init: &Expr,
+        env: &dyn BceEnv,
+    ) {
         let snap = self.clone();
         self.invalidate_var(name);
-        self.apply_binding_from_snap(name, init, &snap, env);
+        self.apply_binding_from_snap(name, ty, init, &snap, env);
     }
 
     /// Record an assignment `name <op>= rhs`.
@@ -1534,7 +1735,7 @@ impl WuffsBceState {
                     }
                 }
                 self.invalidate_var(name);
-                self.apply_binding_from_snap(name, rhs, &snap, env);
+                self.apply_binding_from_snap(name, env.var_int_type(name), rhs, &snap, env);
             }
             AssignOp::AddAssign | AssignOp::SubAssign => {
                 if let Some(k) = Self::extract_const_i128(rhs, env) {
@@ -1649,24 +1850,29 @@ impl WuffsBceState {
     fn apply_binding_from_snap(
         &mut self,
         name: &str,
+        ty: Option<IntTypeInfo>,
         init: &Expr,
         snap: &WuffsBceState,
         env: &dyn BceEnv,
     ) {
+        let after = Rebound { env, name, ty };
         // 1. Slice allocation `alloc<T>(size)`
         if let ExprKind::Alloc { size, .. } = &init.kind {
+            if !snap.is_list_len(size, env) {
+                return;
+            }
             if let Some(sz_iv) = snap.eval_interval(size, env) {
                 if sz_iv.lo > 0 && sz_iv.lo <= u64::MAX as i128 {
                     if self.tighten_slice_min_len(name, sz_iv.lo as u64) {
                         self.propagate_lower_bound_from(
                             Atom::SliceLen(name.to_string()),
                             sz_iv.lo,
-                            env,
+                            &after,
                         );
                     }
                 }
                 if sz_iv.lo == sz_iv.hi && sz_iv.lo >= 0 && sz_iv.lo <= u64::MAX as i128 {
-                    self.slice_exact_len.insert(name.to_string(), sz_iv.lo as u64);
+                    self.set_slice_exact_len(name, sz_iv.lo as u64);
                 }
             }
             if let Some(sz_var) = Self::extract_ident(size) {
@@ -1688,10 +1894,15 @@ impl WuffsBceState {
             return;
         }
 
-        // 2. Interval of `init`
-        if let Some(iv) = snap.eval_interval(init, env) {
-            self.tighten_interval(name, iv, env);
+        // 2. Interval of `init`. A value that doesn't fit the new type is changed on the way in,
+        //    so then nothing below is true of `name` either.
+        let (Some(ty), Some(iv)) = (ty, snap.eval_interval(init, env)) else {
+            return;
+        };
+        if !iv.fits(ty) {
+            return;
         }
+        self.tighten_interval(name, iv, &after);
 
         let self_atom = Atom::Var(name.to_string());
 
@@ -1704,7 +1915,7 @@ impl WuffsBceState {
             return;
         }
         if let Some(src_v) = Self::extract_ident(init) {
-            if src_v != name && env.const_int_val(src_v).is_none() {
+            if src_v != name && snap.extract_simple_atom(init, env).is_some() {
                 let va = Atom::Var(src_v.to_string());
                 self.add_diff_le(self_atom.clone(), va.clone(), 0);
                 self.add_diff_le(va, self_atom, 0);
@@ -1753,20 +1964,20 @@ impl WuffsBceState {
                 ts.record_cond(cond, env);
                 let mut ts_bound = ts.clone();
                 ts_bound.invalidate_var(name);
-                ts_bound.apply_binding_from_snap(name, te, &ts, env);
+                ts_bound.apply_binding_from_snap(name, Some(ty), te, &ts, env);
 
                 let mut es = snap.clone();
                 es.record_negated_cond(cond, env);
                 let mut es_bound = es.clone();
                 es_bound.invalidate_var(name);
-                es_bound.apply_binding_from_snap(name, ee, &es, env);
+                es_bound.apply_binding_from_snap(name, Some(ty), ee, &es, env);
 
                 // Extract joined facts about `name` only!
                 if let (Some(ia), Some(ib)) = (
                     ts_bound.intervals.get(name).copied(),
                     es_bound.intervals.get(name).copied(),
                 ) {
-                    self.tighten_interval(name, ia.join(ib), env);
+                    self.tighten_interval(name, ia.join(ib), &after);
                 }
                 if let Some(edges_t) = ts_bound.diff_le.get(&self_atom) {
                     for (dst, &ct) in edges_t {
@@ -1793,6 +2004,9 @@ impl WuffsBceState {
 
         // 6. Binary expression bindings
         if let ExprKind::Binary { op, lhs, rhs } = &init.kind {
+            if !snap.same_math(*op, lhs, rhs, env) {
+                return;
+            }
             match op {
                 BinOp::Add => {
                     // `let y = x + k` (overflow-free)
@@ -2008,7 +2222,13 @@ impl WuffsBceState {
             })
             .unwrap_or_else(|| var_ty.max_val());
         if lo <= hi {
-            self.tighten_interval(var, Interval { lo, hi }, env);
+            // `var` isn't bound yet.
+            let after = Rebound {
+                env,
+                name: var,
+                ty: Some(var_ty),
+            };
+            self.tighten_interval(var, Interval { lo, hi }, &after);
         }
 
         let va = Atom::Var(var.to_string());
@@ -2076,6 +2296,17 @@ impl WuffsBceState {
 
         let mut cond_conjuncts = Vec::new();
         Self::collect_and_conjuncts(cond, &mut cond_conjuncts);
+        // A guard only holds a counter back if it compares the numbers the maths does.
+        cond_conjuncts.retain(|c| match &c.kind {
+            ExprKind::Binary { op, lhs, rhs } => {
+                header.same_math(*op, lhs, rhs, env)
+                    && [lhs, rhs].into_iter().all(|side| match &side.kind {
+                        ExprKind::Binary { op, lhs, rhs } => header.same_math(*op, lhs, rhs, env),
+                        _ => true,
+                    })
+            }
+            _ => false,
+        });
 
         for mv in loop_mutated {
             let Some(ty) = env.var_int_type(mv) else {
@@ -2438,7 +2669,8 @@ impl WuffsBceState {
         width: u64,
         env: &dyn BceEnv,
     ) -> bool {
-        if width == 0 {
+        // `s[({ s = b; k }) % s.len]` is below the length of the new `s`, and reads the old one.
+        if width == 0 || self.aliased.contains(slice_name) {
             return false;
         }
         let w = width as i128;
@@ -2460,7 +2692,8 @@ impl WuffsBceState {
                 rhs,
             } = &idx_expr.kind
             {
-                if self.eval_interval(lhs, env).is_some_and(|iv| iv.lo >= 0) {
+                if self.same_math(BinOp::Rem, lhs, rhs, env)
+                    && self.eval_interval(lhs, env).is_some_and(|iv| iv.lo >= 0) {
                     if let Some(da) = self.extract_simple_atom(rhs, env) {
                         if self.is_nonneg_atom(&da, env)
                             && self.query_diff_le(&da, &target).is_some_and(|d| d <= 0)
@@ -2477,9 +2710,11 @@ impl WuffsBceState {
                 rhs,
             } = &idx_expr.kind
             {
+                let math = self.same_math(BinOp::BitAnd, lhs, rhs, env);
                 for side in [lhs.as_ref(), rhs.as_ref()] {
                     if let Some(ma) = self.extract_simple_atom(side, env) {
-                        if self.is_nonneg_atom(&ma, env)
+                        if math
+                            && self.is_nonneg_atom(&ma, env)
                             && self.query_diff_le(&ma, &target).is_some_and(|d| d <= -1)
                         {
                             return true;
@@ -2781,6 +3016,9 @@ impl WuffsBceState {
         // Binary `+` / `-`
         if let ExprKind::Binary { op, lhs, rhs } = &expr.kind {
             let ty = self.expr_type_or_usize(expr, env);
+            if !self.same_math(*op, lhs, rhs, env) {
+                return None;
+            }
             match op {
                 BinOp::Add => {
                     let lt = self.extract_checked_affine_inner(lhs, env)?;
@@ -2930,50 +3168,56 @@ impl WuffsBceState {
 
     pub(crate) fn collect_block_mutated_vars(block: &Block, out: &mut HashSet<String>) {
         let mut shadowed = HashSet::new();
-        Self::collect_block_mutated_vars_inner(block, true, &mut shadowed, out);
+        Self::collect_block_mutated_vars_inner(block, Look::THROUGH_INDEX, &mut shadowed, out);
     }
 
     pub(crate) fn collect_block_mutated_vars_no_index(block: &Block, out: &mut HashSet<String>) {
         let mut shadowed = HashSet::new();
-        Self::collect_block_mutated_vars_inner(block, false, &mut shadowed, out);
+        Self::collect_block_mutated_vars_inner(block, Look::NAMES, &mut shadowed, out);
     }
 
     pub(crate) fn collect_expr_mutated_vars_no_index(expr: &Expr, out: &mut HashSet<String>) {
         let mut shadowed = HashSet::new();
-        Self::collect_expr_mutated_vars_inner(expr, false, &mut shadowed, out);
+        Self::collect_expr_mutated_vars_inner(expr, Look::NAMES, &mut shadowed, out);
+    }
+
+    /// The variables that `expr` changes on the way to its value. `i.wrapping_add(1)` is not one.
+    pub(crate) fn collect_changed_by_expr(expr: &Expr, out: &mut HashSet<String>) {
+        let look = Look { number_methods_read: true, ..Look::NAMES };
+        Self::collect_expr_mutated_vars_inner(expr, look, &mut HashSet::new(), out);
     }
 
     fn collect_expr_mutated_vars(expr: &Expr, out: &mut HashSet<String>) {
         let mut shadowed = HashSet::new();
-        Self::collect_expr_mutated_vars_inner(expr, true, &mut shadowed, out);
+        Self::collect_expr_mutated_vars_inner(expr, Look::THROUGH_INDEX, &mut shadowed, out);
     }
 
     fn collect_block_mutated_vars_inner(
         block: &Block,
-        peel_index: bool,
+        look: Look,
         shadowed: &mut HashSet<String>,
         out: &mut HashSet<String>,
     ) {
         let saved = shadowed.clone();
         for s in &block.stmts {
-            Self::collect_stmt_mutated_vars_inner(s, peel_index, shadowed, out);
+            Self::collect_stmt_mutated_vars_inner(s, look, shadowed, out);
         }
         if let Some(t) = &block.tail {
-            Self::collect_tail_mutated_vars_inner(t, peel_index, shadowed, out);
+            Self::collect_tail_mutated_vars_inner(t, look, shadowed, out);
         }
         *shadowed = saved;
     }
 
     fn collect_stmt_mutated_vars_inner(
         stmt: &Stmt,
-        peel_index: bool,
+        look: Look,
         shadowed: &mut HashSet<String>,
         out: &mut HashSet<String>,
     ) {
         match stmt {
-            Stmt::Tail(t) => Self::collect_tail_mutated_vars_inner(t, peel_index, shadowed, out),
+            Stmt::Tail(t) => Self::collect_tail_mutated_vars_inner(t, look, shadowed, out),
             Stmt::ParBlock { body, .. } | Stmt::Unsafe { body, .. } => {
-                Self::collect_block_mutated_vars_inner(body, peel_index, shadowed, out);
+                Self::collect_block_mutated_vars_inner(body, look, shadowed, out);
             }
             Stmt::For {
                 var, iter, body, ..
@@ -2981,56 +3225,56 @@ impl WuffsBceState {
             | Stmt::ParFor {
                 var, iter, body, ..
             } => {
-                Self::collect_expr_mutated_vars_inner(iter, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(iter, look, shadowed, out);
                 let inserted = shadowed.insert(var.clone());
-                Self::collect_block_mutated_vars_inner(body, peel_index, shadowed, out);
+                Self::collect_block_mutated_vars_inner(body, look, shadowed, out);
                 if inserted {
                     shadowed.remove(var);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                Self::collect_expr_mutated_vars_inner(cond, peel_index, shadowed, out);
-                Self::collect_block_mutated_vars_inner(body, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(cond, look, shadowed, out);
+                Self::collect_block_mutated_vars_inner(body, look, shadowed, out);
             }
         }
     }
 
     fn collect_tail_mutated_vars_inner(
         ts: &TailStmt,
-        peel_index: bool,
+        look: Look,
         shadowed: &mut HashSet<String>,
         out: &mut HashSet<String>,
     ) {
         match ts {
             TailStmt::Let { pattern, init, .. } => {
-                Self::collect_expr_mutated_vars_inner(init, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(init, look, shadowed, out);
                 Self::collect_pattern_idents(pattern, shadowed);
             }
             TailStmt::Assign { lhs, rhs, .. } => {
-                if let Some(root) = Self::extract_root_ident_opt(lhs, peel_index) {
+                if let Some(root) = Self::extract_root_ident_opt(lhs, look.peel_index) {
                     if !shadowed.contains(&root) {
                         out.insert(root);
                     }
                 }
-                Self::collect_expr_mutated_vars_inner(lhs, peel_index, shadowed, out);
-                Self::collect_expr_mutated_vars_inner(rhs, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(lhs, look, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(rhs, look, shadowed, out);
             }
             TailStmt::Return { value, .. } | TailStmt::Break { value, .. } => {
                 if let Some(v) = value {
-                    Self::collect_expr_mutated_vars_inner(v, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(v, look, shadowed, out);
                 }
             }
             TailStmt::Invariant { cond, .. } | TailStmt::Assert { cond, .. } => {
-                Self::collect_expr_mutated_vars_inner(cond, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(cond, look, shadowed, out);
             }
-            TailStmt::Expr(e) => Self::collect_expr_mutated_vars_inner(e, peel_index, shadowed, out),
+            TailStmt::Expr(e) => Self::collect_expr_mutated_vars_inner(e, look, shadowed, out),
             TailStmt::Continue { .. } => {}
         }
     }
 
     fn collect_expr_mutated_vars_inner(
         expr: &Expr,
-        peel_index: bool,
+        look: Look,
         shadowed: &mut HashSet<String>,
         out: &mut HashSet<String>,
     ) {
@@ -3039,21 +3283,21 @@ impl WuffsBceState {
                 op: UnaryOp::RefMut,
                 expr: inner,
             } => {
-                if let Some(root) = Self::extract_root_ident_opt(inner, peel_index) {
+                if let Some(root) = Self::extract_root_ident_opt(inner, look.peel_index) {
                     if !shadowed.contains(&root) {
                         out.insert(root);
                     }
                 }
-                Self::collect_expr_mutated_vars_inner(inner, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(inner, look, shadowed, out);
             }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Cast { expr: inner, .. }
             | ExprKind::FieldAccess { target: inner, .. } => {
-                Self::collect_expr_mutated_vars_inner(inner, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(inner, look, shadowed, out);
             }
             ExprKind::Binary { lhs, rhs, .. } | ExprKind::Range { start: lhs, end: rhs, .. } => {
-                Self::collect_expr_mutated_vars_inner(lhs, peel_index, shadowed, out);
-                Self::collect_expr_mutated_vars_inner(rhs, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(lhs, look, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(rhs, look, shadowed, out);
             }
             ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::FieldAccess { target, field } = &callee.kind {
@@ -3094,27 +3338,28 @@ impl WuffsBceState {
                             | "bond_entropy"
                             | "exp_zz"
                             | "expectation_local"
-                    ) {
-                        if let Some(root) = Self::extract_root_ident_opt(target, peel_index) {
+                    ) && !(look.number_methods_read && super::FnEmitter::method_only_reads(field))
+                    {
+                        if let Some(root) = Self::extract_root_ident_opt(target, look.peel_index) {
                             if !shadowed.contains(&root) {
                                 out.insert(root);
                             }
                         }
                     }
                 }
-                Self::collect_expr_mutated_vars_inner(callee, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(callee, look, shadowed, out);
                 for a in args {
-                    Self::collect_expr_mutated_vars_inner(&a.value, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(&a.value, look, shadowed, out);
                 }
             }
             ExprKind::Index { target, indices } => {
-                Self::collect_expr_mutated_vars_inner(target, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(target, look, shadowed, out);
                 for idx in indices {
-                    Self::collect_expr_mutated_vars_inner(idx, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(idx, look, shadowed, out);
                 }
             }
             ExprKind::Block(b) | ExprKind::Region { body: b, .. } => {
-                Self::collect_block_mutated_vars_inner(b, peel_index, shadowed, out);
+                Self::collect_block_mutated_vars_inner(b, look, shadowed, out);
             }
             ExprKind::If { .. } => {
                 let mut cur = expr;
@@ -3125,14 +3370,14 @@ impl WuffsBceState {
                         else_branch,
                     } = &cur.kind
                     else {
-                        Self::collect_expr_mutated_vars_inner(cur, peel_index, shadowed, out);
+                        Self::collect_expr_mutated_vars_inner(cur, look, shadowed, out);
                         break;
                     };
-                    Self::collect_expr_mutated_vars_inner(cond, peel_index, shadowed, out);
-                    Self::collect_block_mutated_vars_inner(then_block, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(cond, look, shadowed, out);
+                    Self::collect_block_mutated_vars_inner(then_block, look, shadowed, out);
                     match else_branch {
                         Some(ElseBranch::Block(b)) => {
-                            Self::collect_block_mutated_vars_inner(b, peel_index, shadowed, out);
+                            Self::collect_block_mutated_vars_inner(b, look, shadowed, out);
                             break;
                         }
                         Some(ElseBranch::If(e)) => cur = e,
@@ -3141,11 +3386,11 @@ impl WuffsBceState {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                Self::collect_expr_mutated_vars_inner(scrutinee, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(scrutinee, look, shadowed, out);
                 for arm in arms {
                     let saved = shadowed.clone();
                     Self::collect_pattern_idents(&arm.pattern, shadowed);
-                    Self::collect_expr_mutated_vars_inner(&arm.body, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(&arm.body, look, shadowed, out);
                     *shadowed = saved;
                 }
             }
@@ -3156,10 +3401,10 @@ impl WuffsBceState {
                 body,
                 ..
             } => {
-                Self::collect_expr_mutated_vars_inner(init, peel_index, shadowed, out);
-                Self::collect_expr_mutated_vars_inner(iter, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(init, look, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(iter, look, shadowed, out);
                 let inserted = shadowed.insert(var.clone());
-                Self::collect_block_mutated_vars_inner(body, peel_index, shadowed, out);
+                Self::collect_block_mutated_vars_inner(body, look, shadowed, out);
                 if inserted {
                     shadowed.remove(var);
                 }
@@ -3169,32 +3414,32 @@ impl WuffsBceState {
                 for p in params {
                     shadowed.insert(p.name.clone());
                 }
-                Self::collect_expr_mutated_vars_inner(body, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(body, look, shadowed, out);
                 *shadowed = saved;
             }
             ExprKind::Array(elems) | ExprKind::Tuple(elems) => {
                 for e in elems {
-                    Self::collect_expr_mutated_vars_inner(e, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(e, look, shadowed, out);
                 }
             }
             ExprKind::Alloc { size, .. } => {
-                Self::collect_expr_mutated_vars_inner(size, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(size, look, shadowed, out);
             }
             ExprKind::TensorNew { dims, args, .. } => {
                 for d in dims {
-                    Self::collect_expr_mutated_vars_inner(d, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(d, look, shadowed, out);
                 }
                 for a in args {
-                    Self::collect_expr_mutated_vars_inner(&a.value, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(&a.value, look, shadowed, out);
                 }
             }
             ExprKind::MpsNew {
                 length, chi, args, ..
             } => {
-                Self::collect_expr_mutated_vars_inner(length, peel_index, shadowed, out);
-                Self::collect_expr_mutated_vars_inner(chi, peel_index, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(length, look, shadowed, out);
+                Self::collect_expr_mutated_vars_inner(chi, look, shadowed, out);
                 for a in args {
-                    Self::collect_expr_mutated_vars_inner(&a.value, peel_index, shadowed, out);
+                    Self::collect_expr_mutated_vars_inner(&a.value, look, shadowed, out);
                 }
             }
             ExprKind::Literal(_)
@@ -3204,6 +3449,206 @@ impl WuffsBceState {
             | ExprKind::TensorContract { .. } => {}
         }
     }
+}
+
+/// The number a `const NAME: ty = expr` has in the running program, or `None` when working it out
+/// here could give another one: a step or a cast that leaves its type.
+pub(crate) fn const_value(
+    expr: &Expr,
+    ty: IntTypeInfo,
+    known: &HashMap<String, (i128, IntTypeInfo)>,
+) -> Option<i128> {
+    let v = match &expr.kind {
+        ExprKind::Literal(Literal::Int { value, .. }) => i128::try_from(*value).ok()?,
+        ExprKind::Path(p) if p.segments.len() == 1 => known.get(&p.segments[0])?.0,
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => const_value(inner, IntTypeInfo { signed: true, ..ty }, known).or_else(|| {
+            // The magnitude of the smallest number doesn't fit on its own.
+            const_value(inner, IntTypeInfo { signed: false, ..ty }, known)
+        })?
+        .checked_neg()?,
+        // What type a sum inside a cast has isn't known here, a plain number's doesn't matter.
+        ExprKind::Cast { expr: inner, .. }
+            if matches!(inner.kind, ExprKind::Path(_)) || WuffsBceState::is_literal(inner) =>
+        {
+            const_value(inner, ty, known)?
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (l, r) = (const_value(lhs, ty, known)?, const_value(rhs, ty, known)?);
+            match op {
+                BinOp::Add => l.checked_add(r)?,
+                BinOp::Sub => l.checked_sub(r)?,
+                BinOp::Mul => l.checked_mul(r)?,
+                BinOp::Div => l.checked_div(r)?,
+                BinOp::Rem => l.checked_rem(r)?,
+                BinOp::BitAnd => l & r,
+                BinOp::BitOr => l | r,
+                BinOp::Shl if (0..i128::from(ty.bits)).contains(&r) && l >= 0 => {
+                    l.checked_mul(1i128 << r)?
+                }
+                BinOp::Shr if (0..i128::from(ty.bits)).contains(&r) => l >> r,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Interval::exact(v).fits(ty).then_some(v)
+}
+
+/// Calls `f` on `expr` and on every expression inside it, closures and nested blocks included.
+pub(crate) fn visit_exprs(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(expr);
+    match &expr.kind {
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::FieldAccess { target: inner, .. }
+        | ExprKind::Alloc { size: inner, .. }
+        | ExprKind::Closure { body: inner, .. } => visit_exprs(inner, f),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
+            visit_exprs(lhs, f);
+            visit_exprs(rhs, f);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            visit_exprs(callee, f);
+            args.iter().for_each(|a| visit_exprs(&a.value, f));
+        }
+        ExprKind::Index { target, indices } => {
+            visit_exprs(target, f);
+            indices.iter().for_each(|i| visit_exprs(i, f));
+        }
+        ExprKind::Block(b) | ExprKind::Region { body: b, .. } => visit_block_exprs(b, f),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            visit_exprs(cond, f);
+            visit_block_exprs(then_block, f);
+            match else_branch {
+                Some(ElseBranch::Block(b)) => visit_block_exprs(b, f),
+                Some(ElseBranch::If(e)) => visit_exprs(e, f),
+                None => {}
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            visit_exprs(scrutinee, f);
+            arms.iter().for_each(|a| visit_exprs(&a.body, f));
+        }
+        ExprKind::ParReduce {
+            init, iter, body, ..
+        } => {
+            visit_exprs(init, f);
+            visit_exprs(iter, f);
+            visit_block_exprs(body, f);
+        }
+        ExprKind::Array(es) | ExprKind::Tuple(es) => es.iter().for_each(|e| visit_exprs(e, f)),
+        ExprKind::TensorNew { dims, args, .. } => {
+            dims.iter().for_each(|d| visit_exprs(d, f));
+            args.iter().for_each(|a| visit_exprs(&a.value, f));
+        }
+        ExprKind::MpsNew {
+            length, chi, args, ..
+        } => {
+            visit_exprs(length, f);
+            visit_exprs(chi, f);
+            args.iter().for_each(|a| visit_exprs(&a.value, f));
+        }
+        ExprKind::Literal(_)
+        | ExprKind::Path(_)
+        | ExprKind::Unit
+        | ExprKind::QRegNew { .. }
+        | ExprKind::TensorContract { .. } => {}
+    }
+}
+
+pub(crate) fn visit_block_exprs(block: &Block, f: &mut dyn FnMut(&Expr)) {
+    fn tail(t: &TailStmt, f: &mut dyn FnMut(&Expr)) {
+        match t {
+            TailStmt::Let { init, .. } => visit_exprs(init, f),
+            TailStmt::Assign { lhs, rhs, .. } => {
+                visit_exprs(lhs, f);
+                visit_exprs(rhs, f);
+            }
+            TailStmt::Return { value, .. } | TailStmt::Break { value, .. } => {
+                if let Some(v) = value {
+                    visit_exprs(v, f);
+                }
+            }
+            TailStmt::Invariant { cond, .. } | TailStmt::Assert { cond, .. } => visit_exprs(cond, f),
+            TailStmt::Expr(e) => visit_exprs(e, f),
+            TailStmt::Continue { .. } => {}
+        }
+    }
+    for s in &block.stmts {
+        match s {
+            Stmt::Tail(t) => tail(t, f),
+            Stmt::ParBlock { body, .. } | Stmt::Unsafe { body, .. } => visit_block_exprs(body, f),
+            Stmt::For { iter, body, .. } | Stmt::ParFor { iter, body, .. } => {
+                visit_exprs(iter, f);
+                visit_block_exprs(body, f);
+            }
+            Stmt::While { cond, body, .. } => {
+                visit_exprs(cond, f);
+                visit_block_exprs(body, f);
+            }
+        }
+    }
+    if let Some(t) = &block.tail {
+        tail(t, f);
+    }
+}
+
+pub(crate) fn expr_mentions(expr: &Expr, name: &str) -> bool {
+    let mut found = false;
+    visit_exprs(expr, &mut |e| found |= WuffsBceState::extract_ident(e) == Some(name));
+    found
+}
+
+/// Names whose `&mut` outlives the expression it is in, so a later write can reach them without
+/// naming them: `let p = &mut x`, a struct that holds `&mut x`, `let p = same(&mut x)`.
+///
+/// `f(&mut x)` is over when `f` returns, unless `f` can keep the reference. `keeps(call)` says
+/// whether it can. The call itself already ends the facts about `x`.
+pub(crate) fn names_written_through_borrows(
+    block: &Block,
+    keeps: &mut dyn FnMut(&Expr) -> bool,
+) -> HashSet<String> {
+    let mut over_after_call = HashSet::new();
+    let mut out = HashSet::new();
+    visit_block_exprs(block, &mut |e| match &e.kind {
+        // A call comes before its arguments here.
+        ExprKind::Call { callee, args, .. } => {
+            let is_borrow =
+                |a: &Expr| matches!(a.kind, ExprKind::Unary { op: UnaryOp::RefMut, .. });
+            let method_of = match &callee.kind {
+                ExprKind::FieldAccess { target, .. } => WuffsBceState::extract_ident(target),
+                _ => None,
+            };
+            if method_of.is_none() && !args.iter().any(|a| is_borrow(&a.value)) {
+                return;
+            }
+            if keeps(e) {
+                out.extend(method_of.map(str::to_string));
+            } else {
+                over_after_call.extend(args.iter().filter(|a| is_borrow(&a.value)).map(|a| a.value.id));
+            }
+        }
+        ExprKind::Unary {
+            op: UnaryOp::RefMut,
+            expr: inner,
+        } if !over_after_call.contains(&e.id) => {
+            out.extend(WuffsBceState::extract_root_ident_opt(inner, false));
+        }
+        _ => {}
+    });
+    out
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3792,7 +4237,7 @@ mod tests {
         let env = MockEnv::new().u64_var("p").u64_var("lim").slice_var("buf");
         let mut st = WuffsBceState::new();
         st.record_requires(&parse_expr("lim <= buf.len()"), &env);
-        st.record_let("p", &parse_expr("0usize"), &env);
+        st.record_let("p", env.var_int_type("p"), &parse_expr("0usize"), &env);
 
         let (cond, body) = parse_while("while p + 4usize <= lim { p = p + 4usize }");
         let mut mutated = HashSet::new();
@@ -3815,7 +4260,7 @@ mod tests {
             .slice_var("buf");
         let mut st = WuffsBceState::new();
         st.record_requires(&parse_expr("lim <= buf.len()"), &env);
-        st.record_let("p", &parse_expr("0usize"), &env);
+        st.record_let("p", env.var_int_type("p"), &parse_expr("0usize"), &env);
 
         // Variable step `p += step` could wrap `p` to near `u64::MAX`!
         let (cond, body) = parse_while("while p + 4usize <= lim { p += step }");
@@ -3836,7 +4281,7 @@ mod tests {
         let env = MockEnv::new().u64_var("hlit").slice_var("lit_lens");
         let mut st = WuffsBceState::new();
         st.record_requires(&parse_expr("lit_lens.len() >= 286usize"), &env);
-        st.record_let("hlit", &parse_expr("286usize"), &env);
+        st.record_let("hlit", env.var_int_type("hlit"), &parse_expr("286usize"), &env);
 
         let (cond, body) = parse_while("while hlit > 257usize { hlit -= 1usize }");
         let mut mutated = HashSet::new();
@@ -3854,7 +4299,7 @@ mod tests {
         let env = MockEnv::new().u64_var("i").slice_var("arr");
         let mut st = WuffsBceState::new();
         st.record_requires(&parse_expr("arr.len() >= 10usize"), &env);
-        st.record_let("i", &parse_expr("5usize"), &env);
+        st.record_let("i", env.var_int_type("i"), &parse_expr("5usize"), &env);
 
         let (cond, body) = parse_while("while i < 10usize { i -= 1usize }");
         let mut mutated = HashSet::new();
@@ -4312,7 +4757,7 @@ pub fn f(i: usize) -> u8 {
         st.record_requires(&parse_expr("s.len >= 16usize"), &env);
         assert!(!st.slice_min_len.contains_key("s"));
         // `let x = s.len` MUST NOT mark `x` as `bounded_by_slice` or `x == SliceLen("s")`.
-        st.record_let("x", &parse_expr("s.len"), &env);
+        st.record_let("x", env.var_int_type("x"), &parse_expr("s.len"), &env);
         assert!(!st.bounded_by_slice.contains("x"));
         assert!(st.query_diff_le(&Atom::Var("x".into()), &Atom::SliceLen("s".into())).is_none());
         // Valid slice still works.

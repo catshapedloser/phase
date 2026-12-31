@@ -1364,6 +1364,9 @@ enum Cmd {
         /// Make the smallest file instead of the fastest one
         #[arg(long, conflicts_with = "opt_level")]
         small: bool,
+        /// Keep every check the compiler has a proof for, and stop with the line if one was needed after all
+        #[arg(long = "test-proofs")]
+        test_proofs: bool,
         #[arg(long, conflicts_with = "dylib")]
         emit_obj: bool,
         #[arg(long, conflicts_with = "emit_obj")]
@@ -1415,6 +1418,9 @@ enum Cmd {
         sanitize: bool,
         #[arg(long = "opt-level", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=3))]
         opt_level: u8,
+        /// Keep every check the compiler has a proof for, and stop with the line if one was needed after all
+        #[arg(long = "test-proofs")]
+        test_proofs: bool,
         #[arg(long = "link-c")]
         link_c: Vec<PathBuf>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -2178,6 +2184,7 @@ fn run_cli() -> Result<i32, String> {
             sanitize,
             opt_level,
             small,
+            test_proofs,
             emit_obj,
             dylib,
             host_plugin,
@@ -2186,6 +2193,9 @@ fn run_cli() -> Result<i32, String> {
             link_c,
             format,
         } => {
+            if test_proofs {
+                phase_codegen::test_proofs();
+            }
             if host_plugin && !dylib {
                 return Err("`--host-plugin` requires `--dylib`".to_string());
             }
@@ -2550,10 +2560,14 @@ fn run_cli() -> Result<i32, String> {
             file,
             sanitize,
             opt_level,
+            test_proofs,
             link_c,
             format,
             args,
         } => {
+            if test_proofs {
+                phase_codegen::test_proofs();
+            }
             let t_all = std::time::Instant::now();
             let (display_name, raw_src) = read_source_arg(&file)?;
             let fp_opt = if file == Path::new("-") {

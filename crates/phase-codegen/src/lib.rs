@@ -16,6 +16,7 @@ use phase_par::analyze_parallel;
 use thiserror::Error;
 
 pub use build_cache::{BuildCache, BuildKey, BuildOutput};
+pub use emit::test_proofs;
 pub use types::Target;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
