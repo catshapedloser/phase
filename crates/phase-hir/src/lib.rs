@@ -5357,21 +5357,18 @@ impl Checker {
                                     HirType::Slice { .. }
                                         | HirType::RefSlice { .. }
                                         | HirType::Fn { .. }
-                                ) || (b
-                                    .is_borrow_of
-                                    .as_ref()
-                                    .is_some_and(|bt| bt.const_range.is_some_and(|(lo, hi)| hi == lo.saturating_add(1)))
-                                    && matches!(
-                                        this.resolve_infer(&b.ty),
-                                        HirType::Ref { inner, .. } | HirType::MutRef { inner, .. }
-                                            if !matches!(
-                                                this.resolve_infer(&inner),
-                                                HirType::Ref { .. }
-                                                    | HirType::MutRef { .. }
-                                                    | HirType::RefSlice { .. }
-                                                    | HirType::Slice { .. }
-                                            )
-                                    )))))
+                                ) || matches!(
+                                    this.resolve_infer(&b.ty),
+                                    HirType::Ref { inner, .. } | HirType::MutRef { inner, .. }
+                                        if {
+                                            let r = this.resolve_infer(&inner);
+                                            (!matches!(r, HirType::Slice { .. })
+                                                || b.is_borrow_of
+                                                    .as_ref()
+                                                    .is_some_and(|bt| !bt.field_path.is_empty()))
+                                                && !type_contains_ref_or_region(&r)
+                                        }
+                                ))))
                 };
                 let has_live_borrow = scope_names.iter().any(|nm| {
                     self.lookup_var(nm).is_some_and(|b| is_releasable_borrow(self, b))
@@ -5401,9 +5398,44 @@ impl Checker {
                         self.collect_free_vars_tail(tail, &mut bound, &mut live_vec);
                     }
                     let live_set: HashSet<String> = live_vec.into_iter().map(|(n, _)| n).collect();
+                    let cur_stmt_uses: HashSet<String> = {
+                        let mut bnd = HashSet::new();
+                        let mut uv = Vec::new();
+                        match stmt {
+                            Stmt::Tail(ts) => self.collect_free_vars_tail(ts, &mut bnd, &mut uv),
+                            Stmt::ParBlock { body, .. } | Stmt::Unsafe { body, .. } => {
+                                self.collect_free_vars_block(body, &mut bnd, &mut uv);
+                            }
+                            Stmt::ParFor { var, iter, body, .. } | Stmt::For { var, iter, body, .. } => {
+                                self.collect_free_vars(iter, &mut bnd, &mut uv);
+                                let mut inner = bnd.clone();
+                                inner.insert(var.clone());
+                                self.collect_free_vars_block(body, &mut inner, &mut uv);
+                            }
+                            Stmt::While { cond, body, .. } => {
+                                self.collect_free_vars(cond, &mut bnd, &mut uv);
+                                self.collect_free_vars_block(body, &mut bnd, &mut uv);
+                            }
+                        }
+                        uv.into_iter().map(|(n, _)| n).collect()
+                    };
                     let to_release: Vec<String> = scope_names
                         .into_iter()
                         .filter(|nm| {
+                            let is_plain_ref = self.lookup_var(nm).is_some_and(|b| {
+                                !self.synthetic_ret_borrow_bindings.contains(&b.decl_id)
+                                    && matches!(
+                                        self.resolve_infer(&b.ty),
+                                        HirType::Ref { .. } | HirType::MutRef { .. }
+                                    )
+                                    && !b
+                                        .is_borrow_of
+                                        .as_ref()
+                                        .is_some_and(|bt| bt.const_range.is_some_and(|(lo, hi)| hi == lo.saturating_add(1)))
+                            });
+                            if is_plain_ref && !cur_stmt_uses.contains(nm) {
+                                return false;
+                            }
                             !live_set.contains(nm)
                                 && !self.live_after_names.as_ref().is_some_and(|la| la.contains(nm))
                                 && self.lookup_var(nm).is_some_and(|b| {
@@ -7954,11 +7986,12 @@ impl Checker {
                         Some(pat.id),
                     );
                 }
+                let neg = raw.starts_with('-');
                 let _ = self.validate_int_literal(
                     *value,
                     suffix.as_deref(),
                     raw,
-                    false,
+                    neg,
                     pat.span,
                     pat.id,
                 );
@@ -7966,7 +7999,7 @@ impl Checker {
                     self.validate_unsuffixed_int_for_type(
                         *value,
                         raw,
-                        false,
+                        neg,
                         ty,
                         pat.span,
                         pat.id,
@@ -8917,7 +8950,7 @@ impl Checker {
             ExprKind::Binary { op, lhs, rhs }
                 if matches!(
                     op,
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr
                 ) =>
             {
                 let (Some(a), Some(b)) = (
@@ -8941,6 +8974,22 @@ impl Checker {
                             return Err("constant integer remainder by zero".to_string());
                         }
                         a.checked_rem(b)
+                    }
+                    BinOp::Shl => {
+                        if b < 0 || b >= bits as i128 {
+                            return Err(format!(
+                                "constant integer shift amount `{b}` out of range [0, {bits})"
+                            ));
+                        }
+                        a.checked_shl(b as u32)
+                    }
+                    BinOp::Shr => {
+                        if b < 0 || b >= bits as i128 {
+                            return Err(format!(
+                                "constant integer shift amount `{b}` out of range [0, {bits})"
+                            ));
+                        }
+                        a.checked_shr(b as u32)
                     }
                     _ => unreachable!(),
                 }
@@ -9045,7 +9094,12 @@ impl Checker {
                     match tty {
                         HirType::MutRef { .. }
                         | HirType::RefSlice { is_mut: true, .. }
-                        | HirType::Ptr { is_mut: true, .. } => return None,
+                        | HirType::Ptr { is_mut: true, .. } => {
+                            if let Some(reason) = self.has_shared_ref_ancestor(target) {
+                                return Some(reason);
+                            }
+                            return None;
+                        }
                         HirType::Ref { .. }
                         | HirType::RefSlice { is_mut: false, .. }
                         | HirType::Ptr { is_mut: false, .. } => {
@@ -9514,6 +9568,13 @@ impl Checker {
                         span,
                         Some(lhs.id),
                     );
+                } else if let Some(reason) = self.has_shared_ref_ancestor(target) {
+                    self.diag(
+                        "E_IMMUT_ASSIGN",
+                        format!("cannot assign to field `{field}` through {reason}"),
+                        span,
+                        Some(lhs.id),
+                    );
                 }
                 let field_ty = if let Some((name, fields, _)) = self.resolve_soa_for_field(&t_ty) {
                     if field == "len" {
@@ -9708,6 +9769,13 @@ impl Checker {
                     self.diag(
                         "E_IMMUT_ASSIGN",
                         "cannot assign through dereference of immutable reference",
+                        span,
+                        Some(lhs.id),
+                    );
+                } else if let Some(reason) = self.has_shared_ref_ancestor(inner) {
+                    self.diag(
+                        "E_IMMUT_ASSIGN",
+                        format!("cannot assign through dereference of {reason}"),
                         span,
                         Some(lhs.id),
                     );
@@ -10110,14 +10178,28 @@ impl Checker {
                         .then(|| self.fns.get(&format!("{}__{}", p.segments[0], p.segments[1])).cloned())
                         .flatten()
                 }) {
+                    if fi.is_extern && fi.has_link_name && self.unsafe_depth == 0 {
+                        let fname = p.as_joined();
+                        self.diag(
+                            "E_UNSAFE_REQUIRED",
+                            format!("referencing `#link_name` extern function `{fname}` requires an `unsafe` block"),
+                            expr.span,
+                            Some(expr.id),
+                        );
+                    }
+                    let eff = if fi.is_extern {
+                        effect::FFI_CALL
+                    } else {
+                        effect::PURE
+                    };
                     let ty = HirType::Fn {
                         region: None,
                         mode: Mode::Copy,
                         params: fi.params.into_iter().map(|(_, t, _)| t).collect(),
                         ret: Box::new(fi.ret_type),
                     };
-                    self.record_node(expr.id, ty.clone(), effect::PURE);
-                    (ty, effect::PURE)
+                    self.record_node(expr.id, ty.clone(), eff);
+                    (ty, eff)
                 } else if p.segments.len() == 2 {
                     if let Some((emode, variants)) = self.enums.get(&p.segments[0]).cloned() {
                         if let Some((_, ps)) = variants.iter().find(|(vn, _)| vn == &p.segments[1]) {
@@ -12202,6 +12284,15 @@ impl Checker {
                         _ => self.fresh_infer(),
                     }
                 };
+                // A list inside a struct written above its element's struct (or above an import) still
+                // carries only that struct's name. Look it up, or a copy struct would count as movable.
+                let res = match res {
+                    HirType::Named(name) => match self.structs.get(&name) {
+                        Some((mode, fields)) => HirType::Struct { mode: *mode, fields: fields.clone(), name },
+                        None => HirType::Named(name),
+                    },
+                    other => other,
+                };
                 let is_custom_index = self.resolved_index_calls.contains_key(&expr.id);
                 if res.mode() == Mode::Lin && !is_custom_index {
                     self.diag(
@@ -12260,7 +12351,7 @@ impl Checker {
                 let mut match_eb: Option<Vec<Vec<BorrowTarget>>> = None;
                 let mut match_fb: HashMap<String, Vec<BorrowTarget>> = HashMap::new();
                 let mut has_catch_all = false;
-                let mut seen_ints: HashSet<u128> = HashSet::new();
+                let mut seen_ints: HashSet<(bool, u128)> = HashSet::new();
                 let mut seen_bools: HashSet<bool> = HashSet::new();
                 let mut seen_chars: HashSet<char> = HashSet::new();
                 let mut seen_strs: HashSet<String> = HashSet::new();
@@ -12375,19 +12466,19 @@ impl Checker {
                                     }
                                 }
                             }
-                            PatternKind::Int { value, .. } => {
+                            PatternKind::Int { value, raw, .. } => {
                                 if matches!(&resolved_s_ty, HirType::Bool) {
                                     self.diag(
                                         "E_TYPE_MISMATCH",
-                                        format!("integer pattern `{}` does not match bool scrutinee", value),
+                                        format!("integer pattern `{raw}` does not match bool scrutinee"),
                                         arm.pattern.span,
                                         Some(arm.id),
                                     );
                                 }
-                                if !seen_ints.insert(*value) {
+                                if !seen_ints.insert((raw.starts_with('-'), *value)) {
                                     self.diag(
                                         "E_UNREACHABLE_ARM",
-                                        format!("unreachable match arm: integer `{value}` was already matched"),
+                                        format!("unreachable match arm: integer `{raw}` was already matched"),
                                         arm.span,
                                         Some(arm.id),
                                     );
@@ -15833,10 +15924,39 @@ impl Checker {
         if let Some(sdef) = callee_name.as_ref().and_then(|n| self.struct_defs.get(n).cloned()) {
             self.check_struct_ctor_privacy(&sdef.name, args, call_span, call_id);
             self.record_node(callee.id, HirType::Unit, effect::PURE);
+            let mut tparams = HashMap::new();
+            for tp in &sdef.type_params {
+                if let TypeParamKind::Type { mode, name, bound } = &tp.kind {
+                    tparams.insert(
+                        name.clone(),
+                        (mode.unwrap_or(Mode::Aff), bound.as_deref() == Some("Dup")),
+                    );
+                }
+            }
+            let field_tpls: Vec<HirType> = sdef
+                .fields
+                .iter()
+                .map(|f| self.resolve_type_expr(&f.ty, &tparams, &HashMap::new()))
+                .collect();
             let mut eff = effect::PURE;
             let mut arg_tys = Vec::with_capacity(args.len());
-            for a in args {
-                let (aty, ae) = self.check_expr_with_mode(&a.value, true);
+            for (i, a) in args.iter().enumerate() {
+                let field_idx = a
+                    .name
+                    .as_deref()
+                    .and_then(|n| sdef.fields.iter().position(|f| f.name == n))
+                    .unwrap_or(i);
+                let is_shared_slice_field = matches!(
+                    field_tpls.get(field_idx),
+                    Some(HirType::RefSlice { is_mut: false, .. })
+                ) || matches!(
+                    field_tpls.get(field_idx),
+                    Some(HirType::Ref { inner, .. }) if matches!(inner.as_ref(), HirType::Slice { .. })
+                );
+                let (aty, ae) = self.check_expr_with_mode(&a.value, !is_shared_slice_field);
+                if is_shared_slice_field {
+                    self.check_shared_lend(&a.value, a.span);
+                }
                 eff |= ae;
                 arg_tys.push((aty, a.span, a.value.id));
             }
@@ -15853,20 +15973,11 @@ impl Checker {
                     Some(call_id),
                 );
             }
-            let mut tparams = HashMap::new();
-            for tp in &sdef.type_params {
-                if let TypeParamKind::Type { mode, name, bound } = &tp.kind {
-                    tparams.insert(
-                        name.clone(),
-                        (mode.unwrap_or(Mode::Aff), bound.as_deref() == Some("Dup")),
-                    );
-                }
-            }
             let mut subst: HashMap<String, HirType> = HashMap::new();
             let mut concrete_fields = Vec::new();
             let mut field_sup = Mode::Copy;
             for (i, f) in sdef.fields.iter().enumerate() {
-                let f_tpl = self.resolve_type_expr(&f.ty, &tparams, &HashMap::new());
+                let f_tpl = field_tpls[i].clone();
                 let arg_idx = args
                     .iter()
                     .position(|a| a.name.as_deref() == Some(f.name.as_str()))
@@ -15934,6 +16045,37 @@ impl Checker {
                 if let Some(a) = args.get(arg_idx) {
                     let mut fb = Vec::new();
                     self.extract_all_borrow_targets(&a.value, &mut fb);
+                    let is_shared_slice_i = matches!(
+                        field_tpls.get(i),
+                        Some(HirType::RefSlice { is_mut: false, .. })
+                    ) || matches!(
+                        field_tpls.get(i),
+                        Some(HirType::Ref { inner, .. }) if matches!(inner.as_ref(), HirType::Slice { .. })
+                    );
+                    if fb.is_empty() && is_shared_slice_i {
+                        if let ExprKind::Path(p) = &a.value.kind {
+                            if p.segments.len() == 1 {
+                                if let Some(b) = self.lookup_var(&p.segments[0]) {
+                                    if b.is_borrow_of.is_none()
+                                        && matches!(
+                                            self.resolve_infer(&b.ty),
+                                            HirType::RefSlice { is_mut: true, .. }
+                                                | HirType::MutRef { .. }
+                                        )
+                                    {
+                                        fb.push(BorrowTarget {
+                                            target_id: b.decl_id,
+                                            is_mut: false,
+                                            field_path: Vec::new(),
+                                            ancestors: Vec::new(),
+                                            const_range: None,
+                                            sym_range: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !fb.is_empty() {
                         for bt in &fb {
                             if !all_bts.contains(bt) {
@@ -16158,31 +16300,11 @@ impl Checker {
         let expected_params: Vec<HirType> = if let Some(ref fi) = fn_info {
             if fi.is_extern {
                 eff |= effect::FFI_CALL;
-                if fi.has_link_name && !fi.is_pure && self.unsafe_depth == 0 {
+                if fi.has_link_name && self.unsafe_depth == 0 {
                     let cname = callee_name.as_deref().unwrap_or("<extern>");
                     self.diag(
                         "E_UNSAFE_REQUIRED",
                         format!("calling `#link_name` extern function `{cname}` requires an `unsafe` block"),
-                        call_span,
-                        Some(call_id),
-                    );
-                }
-                if callee_name
-                    .as_ref()
-                    .is_some_and(|n| self.fn_has_link_name.contains(n))
-                    && self.unsafe_depth == 0
-                {
-                    self.diag(
-                        "E_UNSAFE_REQUIRED",
-                        "calling an `extern` function requires an `unsafe` block",
-                        call_span,
-                        Some(call_id),
-                    );
-                }
-                if fi.has_link_name && self.unsafe_depth == 0 {
-                    self.diag(
-                        "E_UNSAFE_REQUIRED",
-                        "calling an `extern` function requires an `unsafe` block",
                         call_span,
                         Some(call_id),
                     );
@@ -38189,6 +38311,166 @@ pub fn main() -> i32 {
             "moving field h.i while disjoint sibling field h.n is borrowed must stay allowed"
         );
     }
+
+    #[test]
+    fn test_i152_struct_field_shared_slice_borrow() {
+        let ok_src = r#"struct T { a: &[i64] }
+fn first(t: &T) -> i64 { t.a[0] }
+fn main() -> i32 {
+  region r {
+    let x = alloc<i64>(4) in r
+    x[0] = 7
+    region w {
+      let t = T { a: x }
+      println("{first(&t)}")
+    }
+    x[0] = 8
+  }
+  0
+}"#;
+        let diags = check(ok_src);
+        assert!(
+            diags.is_ok(),
+            "expected no errors after inner region closes: {diags:?}"
+        );
+
+        let bad_src = r#"struct T { a: &[i64] }
+fn first(t: &T) -> i64 { t.a[0] }
+fn main() -> i32 {
+  region r {
+    let x = alloc<i64>(4) in r
+    x[0] = 7
+    let t = T { a: x }
+    x[0] = 8
+    println("{first(&t)}")
+  }
+  0
+}"#;
+        let bad_diags = check(bad_src);
+        assert!(
+            has_code(bad_diags.clone(), "E_BORROW_ALIAS"),
+            "expected E_BORROW_ALIAS while struct holds shared slice borrow: {bad_diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_const_shift_bounds_checked() {
+        for bad in [
+            "const X: i32 = 1i32 << -1i32
+fn main() -> i32 { 0 }",
+            "const X: i32 = 1i32 << 32i32
+fn main() -> i32 { 0 }",
+            "const X: i64 = 1i64 >> 64i64
+fn main() -> i32 { 0 }",
+            "const X: i32 = 1i32 << 31i32
+fn main() -> i32 { 0 }",
+        ] {
+            assert!(
+                has_code(check(bad), "E_CONST_EVAL"),
+                "expected E_CONST_EVAL for invalid const shift: {bad}"
+            );
+        }
+        for ok in [
+            "const X: u32 = 1u32 << 31u32
+fn main() -> i32 { 0 }",
+            "const X: i32 = 1i32 << 4i32
+fn main() -> i32 { 0 }",
+        ] {
+            assert!(
+                !has_code(check(ok), "E_CONST_EVAL"),
+                "unexpected E_CONST_EVAL for valid const shift: {ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pure_cannot_bypass_link_name_unsafe() {
+        let bad_call = r#"
+#pure
+#link_name("malloc")
+extern "C" fn bad_pure_malloc(n: usize) -> *mut u8;
+pub fn main() -> i32 {
+  let _p = bad_pure_malloc(16usize)
+  0i32
+}
+"#;
+        assert!(
+            has_code(check(bad_call), "E_UNSAFE_REQUIRED"),
+            "#pure must not bypass E_UNSAFE_REQUIRED on #link_name extern calls"
+        );
+        let bad_alias = r#"
+#pure
+#link_name("malloc")
+extern "C" fn bad_pure_malloc(n: usize) -> *mut u8;
+pub fn main() -> i32 {
+  let _f = bad_pure_malloc
+  0i32
+}
+"#;
+        assert!(
+            has_code(check(bad_alias), "E_UNSAFE_REQUIRED"),
+            "#pure must not bypass E_UNSAFE_REQUIRED on #link_name extern value aliases"
+        );
+        let ok_unsafe = r#"
+#pure
+#link_name("abs")
+extern "C" fn c_abs(x: i32) -> i32;
+pub fn main() -> i32 {
+  unsafe { print_i64(c_abs(-5i32) as i64) }
+  0i32
+}
+"#;
+        assert!(
+            !has_code(check(ok_unsafe), "E_UNSAFE_REQUIRED"),
+            "#pure #link_name extern inside unsafe must stay allowed"
+        );
+    }
+
+    #[test]
+    fn test_link_name_extern_value_alias_requires_unsafe() {
+        let bad_alias = r#"
+#link_name("abs")
+extern "C" fn c_abs(x: i32) -> i32;
+pub fn main() -> i32 {
+  let f = c_abs
+  print_i64(f(-5i32) as i64)
+  0i32
+}
+"#;
+        assert!(
+            has_code(check(bad_alias), "E_UNSAFE_REQUIRED"),
+            "aliasing #link_name extern fn outside unsafe must emit E_UNSAFE_REQUIRED"
+        );
+        let bad_arg = r#"
+#link_name("abs")
+extern "C" fn c_abs(x: i32) -> i32;
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
+pub fn main() -> i32 {
+  print_i64(apply(c_abs, -5i32) as i64)
+  0i32
+}
+"#;
+        assert!(
+            has_code(check(bad_arg), "E_UNSAFE_REQUIRED"),
+            "passing #link_name extern fn as arg outside unsafe must emit E_UNSAFE_REQUIRED"
+        );
+        let ok_unsafe = r#"
+#link_name("abs")
+extern "C" fn c_abs(x: i32) -> i32;
+pub fn main() -> i32 {
+  unsafe {
+    let f = c_abs
+    print_i64(f(-5i32) as i64)
+  }
+  0i32
+}
+"#;
+        assert!(
+            !has_code(check(ok_unsafe), "E_UNSAFE_REQUIRED"),
+            "aliasing #link_name extern fn inside unsafe must stay allowed"
+        );
+    }
+
     #[test]
     fn test_link_name_extern_requires_unsafe() {
         let bad = include_str!("../../../tests/safety/refused/map_h11_c_call.ph");
@@ -38396,5 +38678,97 @@ fn g(ro: &[u8]) { f(ro[0usize..2usize]) }
 pub fn main() -> i32 { 0i32 }
 "#;
         assert!(has_code(check(bad_ro), "E_IMMUT_BORROW"));
+    }
+
+    #[test]
+    fn test_nll_release_plain_struct_ref_keeps_borrow_holder_ref_active() {
+        let ok = r#"
+struct P { x: i64, y: i64 }
+pub fn main() -> i32 {
+  let mut a = P { x: 1i64, y: 2i64 }
+  let r = &mut a
+  *r = P { x: 7i64, y: 8i64 }
+  print_i64(a.x)
+  0i32
+}
+"#;
+        let r_ok = check(ok);
+        assert!(r_ok.is_ok(), "plain struct &mut ref must release at last use, got: {:?}", r_ok.err());
+
+        let bad_holder = r#"
+struct VecI64 { t: tensor<i64>[0], p: [i64; 1] }
+impl VecI64 {
+  fn new() -> VecI64 { VecI64(tensor<i64>[0](0i64), [0i64; 1]) }
+  fn push(&mut self, x: i64) {}
+  fn free(self) {}
+  fn as_slice(&self) -> &[i64] { &self.p[0usize..1usize] }
+}
+struct H { p: &[i64] }
+pub fn main() -> i32 {
+  let mut v = VecI64::new()
+  v.push(3i64)
+  let c = [1i64; 4]
+  let mut h = H(&c[0usize..4usize])
+  let q = &mut h
+  q.p = v.as_slice()
+  v.free()
+  print_i64(h.p[0usize])
+  0i32
+}
+"#;
+        assert!(
+            has_code(check(bad_holder), "E_BORROW_ALIAS"),
+            "&mut H where H contains &[i64] must NOT release early before v.free()"
+        );
+    }
+
+    #[test]
+    fn test_field_and_deref_through_shared_ref_ancestor_refused() {
+        let bad_auto_field = check(
+            "struct Inner { x: i64 }\nstruct Outer { p: &mut Inner }\nfn w(r: &Outer) { r.p.x = 5i64 }\npub fn main() -> i32 { 0i32 }",
+        );
+        assert!(
+            has_code(bad_auto_field, "E_IMMUT_ASSIGN"),
+            "mutating r.p.x through shared ref r: &Outer must emit E_IMMUT_ASSIGN"
+        );
+        let bad_deref_field = check(
+            "struct Inner { x: i64 }\nstruct Outer { p: &mut Inner }\nfn w(r: &Outer) { (*r.p).x = 5i64 }\npub fn main() -> i32 { 0i32 }",
+        );
+        assert!(
+            has_code(bad_deref_field, "E_IMMUT_ASSIGN"),
+            "mutating (*r.p).x through shared ref r: &Outer must emit E_IMMUT_ASSIGN"
+        );
+        let ok_mut_field = check(
+            "struct Inner { x: i64 }\nstruct Outer { p: &mut Inner }\nfn w(r: &mut Outer) { r.p.x = 5i64 }\npub fn main() -> i32 { 0i32 }",
+        );
+        assert!(
+            !has_code(ok_mut_field, "E_IMMUT_ASSIGN"),
+            "mutating r.p.x through &mut Outer must stay allowed"
+        );
+    }
+
+    #[test]
+    fn test_deref_mut_field_through_shared_ref_refused() {
+        let bad = check(
+            "struct BoxRef { p: &mut i64 }\n             fn write_bad(r: &BoxRef) { *r.p = 5i64 }\n             pub fn main() -> i32 { 0i32 }",
+        );
+        assert!(
+            has_code(bad, "E_IMMUT_ASSIGN"),
+            "mutating *r.p through shared ref r: &BoxRef must emit E_IMMUT_ASSIGN"
+        );
+        let ok_mut = check(
+            "struct BoxRef { p: &mut i64 }\n             fn write_ok(r: &mut BoxRef) { *r.p = 5i64 }\n             pub fn main() -> i32 { 0i32 }",
+        );
+        assert!(
+            !has_code(ok_mut, "E_IMMUT_ASSIGN"),
+            "mutating *r.p through &mut BoxRef must stay allowed"
+        );
+        let ok_direct = check(
+            "fn write_direct(p: &mut i64) { *p = 5i64 }\n             pub fn main() -> i32 { 0i32 }",
+        );
+        assert!(
+            !has_code(ok_direct, "E_IMMUT_ASSIGN"),
+            "mutating *p directly on p: &mut i64 must stay allowed"
+        );
     }
 }

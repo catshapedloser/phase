@@ -32,6 +32,20 @@ const PT_U64: i32 = 6i32
 const PT_F32: i32 = 7i32
 const PT_SLICE_IMM: i32 = 8i32
 const PT_SLICE_MUT: i32 = 9i32
+const PT_SLICE_IMM_U32: i32 = 10i32
+const PT_SLICE_MUT_U32: i32 = 11i32
+const PT_SLICE_IMM_I32: i32 = 12i32
+const PT_SLICE_MUT_I32: i32 = 13i32
+
+fn px_is_slice(ty: i32) -> bool {
+  ty >= PT_SLICE_IMM && ty <= PT_SLICE_MUT_I32
+}
+
+fn px_slice_elem_ty(ty: i32) -> i32 {
+  if ty == PT_SLICE_IMM_U32 || ty == PT_SLICE_MUT_U32 { return PT_U32 }
+  if ty == PT_SLICE_IMM_I32 || ty == PT_SLICE_MUT_I32 { return PT_I32 }
+  PT_F32
+}
 
 fn px_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
 fn px_is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 }
@@ -258,6 +272,10 @@ fn px_parse_type(s: &[u8], off: usize, end: usize) -> i32 {
   if px_eq_lit(s, a, b, "f32") { return PT_F32 }
   if px_eq_lit(s, a, b, "&[f32]") { return PT_SLICE_IMM }
   if px_eq_lit(s, a, b, "&mut [f32]") { return PT_SLICE_MUT }
+  if px_eq_lit(s, a, b, "&[u32]") { return PT_SLICE_IMM_U32 }
+  if px_eq_lit(s, a, b, "&mut [u32]") { return PT_SLICE_MUT_U32 }
+  if px_eq_lit(s, a, b, "&[i32]") { return PT_SLICE_IMM_I32 }
+  if px_eq_lit(s, a, b, "&mut [i32]") { return PT_SLICE_MUT_I32 }
   PT_ERR
 }
 
@@ -353,7 +371,7 @@ pub fn emit_ptx_from_mir(
         let as0: usize = px_skip_ws(text_buf, ls, lb)
         let mut ae0: usize = lb
         while ae0 > as0 && px_is_ws(text_buf[ae0 - 1usize]) { ae0 -= 1usize }
-        if px_eq_lit(text_buf, as0, ae0, "#gpu") {
+        if (ae0 - as0) >= 4usize && px_eq_lit(text_buf, as0, as0 + 4usize, "#gpu") && ((ae0 - as0) == 4usize || px_is_ws(text_buf[as0 + 4usize])) {
           next_is_gpu = true
         }
       } else if sk == SK_FN_SIG {
@@ -476,8 +494,10 @@ pub fn emit_ptx_from_mir(
         pp = seg_e + 1usize
         continue
       }
-      if vid < 0i32 || (vid as usize) >= PX_MAX_VARS || (pty != PT_SLICE_IMM && pty != PT_SLICE_MUT) {
-        return px_set_err(err_buf, "write_ptx: #gpu kernel params must be &[f32] or &mut [f32]")
+      let is_slice_p: bool = px_is_slice(pty)
+      let is_scalar_p: bool = (pty == PT_U64 || pty == PT_I64 || pty == PT_U32 || pty == PT_I32 || pty == PT_F32)
+      if vid < 0i32 || (vid as usize) >= PX_MAX_VARS || (!is_slice_p && !is_scalar_p) {
+        return px_set_err(err_buf, "write_ptx: unsupported #gpu kernel param type")
       }
       if n_params >= PX_MAX_PARAMS {
         return px_set_err(err_buf, "write_ptx: too many #gpu params (max 16)")
@@ -595,7 +615,14 @@ pub fn emit_ptx_from_mir(
     let _ = px_put_str(out_buf, &mut pos, "(\n")
     let mut pi: usize = 0usize
     while pi < n_params {
-      let _ = px_put_str(out_buf, &mut pos, "  .param .u64 _p")
+      let pty: i32 = var_ty[param_vids[pi] as usize]
+      let _ = px_put_str(out_buf, &mut pos, "  .param .")
+      if px_is_slice(pty) {
+        let _ = px_put_str(out_buf, &mut pos, "u64")
+      } else {
+        let _ = px_put_str(out_buf, &mut pos, px_ptx_type_suffix(pty))
+      }
+      let _ = px_put_str(out_buf, &mut pos, " _p")
       let _ = px_put_u64(out_buf, &mut pos, pi as u64)
       let _ = px_put_str(out_buf, &mut pos, ",\n")
       pi += 1usize
@@ -619,8 +646,12 @@ pub fn emit_ptx_from_mir(
     // Load parameters & compute 1D global thread index
     pi = 0usize
     while pi < n_params {
-      let _ = px_put_str(out_buf, &mut pos, "  ld.param.u64 %rd")
-      let _ = px_put_u64(out_buf, &mut pos, param_vids[pi] as u64)
+      let pty: i32 = var_ty[param_vids[pi] as usize]
+      let load_ty: i32 = if px_is_slice(pty) { PT_U64 } else { pty }
+      let _ = px_put_str(out_buf, &mut pos, "  ld.param.")
+      let _ = px_put_str(out_buf, &mut pos, px_ptx_type_suffix(load_ty))
+      let _ = px_put_byte(out_buf, &mut pos, 32u8)
+      let _ = px_put_reg(out_buf, &mut pos, param_vids[pi], load_ty)
       let _ = px_put_str(out_buf, &mut pos, ", [_p")
       let _ = px_put_u64(out_buf, &mut pos, pi as u64)
       let _ = px_put_str(out_buf, &mut pos, "];\n")
@@ -742,8 +773,12 @@ pub fn emit_ptx_from_mir(
         let _ = px_put_u64(out_buf, &mut pos, ix as u64)
         let _ = px_put_str(out_buf, &mut pos, ", 2;\n  add.u64 %t_addr, %rd")
         let _ = px_put_u64(out_buf, &mut pos, bp as u64)
-        let _ = px_put_str(out_buf, &mut pos, ", %t_off;\n  st.global.f32 [%t_addr], %f")
-        let _ = px_put_u64(out_buf, &mut pos, vl as u64)
+        let bty: i32 = if bp >= 0i32 && (bp as usize) < PX_MAX_VARS { var_ty[bp as usize] } else { PT_SLICE_MUT }
+        let ety: i32 = px_slice_elem_ty(bty)
+        let _ = px_put_str(out_buf, &mut pos, ", %t_off;\n  st.global.")
+        let _ = px_put_str(out_buf, &mut pos, px_ptx_type_suffix(ety))
+        let _ = px_put_str(out_buf, &mut pos, " [%t_addr], ")
+        let _ = px_put_reg(out_buf, &mut pos, vl, ety)
         let _ = px_put_str(out_buf, &mut pos, ";\n")
       } else if sk == SK_STORE {
         // store %slot, %val -> register-promoted mov
@@ -836,8 +871,12 @@ pub fn emit_ptx_from_mir(
           let _ = px_put_u64(out_buf, &mut pos, ix as u64)
           let _ = px_put_str(out_buf, &mut pos, ", 2;\n  add.u64 %t_addr, %rd")
           let _ = px_put_u64(out_buf, &mut pos, bp as u64)
-          let _ = px_put_str(out_buf, &mut pos, ", %t_off;\n  ld.global.f32 %f")
-          let _ = px_put_u64(out_buf, &mut pos, dv as u64)
+          let bty: i32 = if bp >= 0i32 && (bp as usize) < PX_MAX_VARS { var_ty[bp as usize] } else { PT_SLICE_IMM }
+          let ety: i32 = px_slice_elem_ty(bty)
+          let _ = px_put_str(out_buf, &mut pos, ", %t_off;\n  ld.global.")
+          let _ = px_put_str(out_buf, &mut pos, px_ptx_type_suffix(ety))
+          let _ = px_put_byte(out_buf, &mut pos, 32u8)
+          let _ = px_put_reg(out_buf, &mut pos, dv, ety)
           let _ = px_put_str(out_buf, &mut pos, ", [%t_addr];\n")
         } else if sk == SK_BINOP {
           let op0: usize = px_skip_ws(text_buf, rhs + 5usize, lb)
@@ -874,6 +913,8 @@ pub fn emit_ptx_from_mir(
             let _ = px_put_reg(out_buf, &mut pos, b_id, aty)
             let _ = px_put_str(out_buf, &mut pos, ";\n")
           } else {
+            let is_bit_logic: bool = px_eq_lit(text_buf, op0, op1, "bitand") || px_eq_lit(text_buf, op0, op1, "bitor") || px_eq_lit(text_buf, op0, op1, "bitxor")
+            let is_shift: bool = px_eq_lit(text_buf, op0, op1, "shl") || px_eq_lit(text_buf, op0, op1, "shr")
             let inst: str = if px_eq_lit(text_buf, op0, op1, "add") {
               if dty == PT_F32 { "add.rn.f32" } else { "add." }
             } else if px_eq_lit(text_buf, op0, op1, "sub") {
@@ -882,16 +923,59 @@ pub fn emit_ptx_from_mir(
               if dty == PT_F32 { "mul.rn.f32" } else { "mul.lo." }
             } else if px_eq_lit(text_buf, op0, op1, "div") {
               if dty == PT_F32 { "div.rn.f32" } else { "div." }
+            } else if px_eq_lit(text_buf, op0, op1, "rem") {
+              "rem."
+            } else if px_eq_lit(text_buf, op0, op1, "bitand") {
+              "and."
+            } else if px_eq_lit(text_buf, op0, op1, "bitor") {
+              "or."
+            } else if px_eq_lit(text_buf, op0, op1, "bitxor") {
+              "xor."
+            } else if px_eq_lit(text_buf, op0, op1, "shl") {
+              "shl."
+            } else if px_eq_lit(text_buf, op0, op1, "shr") {
+              "shr."
             } else {
               ""
             }
             if inst.len() == 0usize {
               return px_set_err(err_buf, "write_ptx: unsupported arithmetic binop")
             }
+            let bty: i32 = if b_id >= 0i32 && (b_id as usize) < PX_MAX_VARS { var_ty[b_id as usize] } else { PT_U32 }
+            let sh_is_64: bool = is_shift && (bty == PT_U64 || bty == PT_I64)
+            if sh_is_64 {
+              let _ = px_put_str(out_buf, &mut pos, "  cvt.u32.u64 %t_cta, ")
+              let _ = px_put_reg(out_buf, &mut pos, b_id, bty)
+              let _ = px_put_str(out_buf, &mut pos, ";\n")
+            }
             let _ = px_put_str(out_buf, &mut pos, "  ")
             let _ = px_put_str(out_buf, &mut pos, inst)
             if dty != PT_F32 {
-              let _ = px_put_str(out_buf, &mut pos, suf)
+              if is_bit_logic || px_eq_lit(text_buf, op0, op1, "shl") {
+                if dty == PT_U64 || dty == PT_I64 {
+                  let _ = px_put_str(out_buf, &mut pos, "b64")
+                } else {
+                  let _ = px_put_str(out_buf, &mut pos, "b32")
+                }
+              } else {
+                let _ = px_put_str(out_buf, &mut pos, suf)
+              }
+            }
+            if is_shift {
+              let _ = px_put_byte(out_buf, &mut pos, 32u8)
+              let _ = px_put_reg(out_buf, &mut pos, dv, dty)
+              let _ = px_put_str(out_buf, &mut pos, ", ")
+              let _ = px_put_reg(out_buf, &mut pos, a_id, aty)
+              let _ = px_put_str(out_buf, &mut pos, ", ")
+              if sh_is_64 {
+                let _ = px_put_str(out_buf, &mut pos, "%t_cta")
+              } else {
+                let _ = px_put_reg(out_buf, &mut pos, b_id, PT_U32)
+              }
+              let _ = px_put_str(out_buf, &mut pos, ";
+")
+              ei += 1usize
+              continue
             }
             let _ = px_put_byte(out_buf, &mut pos, 32u8)
             let _ = px_put_reg(out_buf, &mut pos, dv, dty)

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+mod match_const;
 mod own_lists;
 mod own_texts;
 mod promises;
@@ -20,9 +21,10 @@ pub struct ParseDiag {
 
 /// The program, ready to check and build.
 pub fn parse_program(tokens: &[Token]) -> Result<Program, Vec<ParseDiag>> {
-    let mut prog = parse_as_written(tokens)?;
+    let (mut prog, const_fn_names) = parse_as_written_with_const_fns(tokens)?;
     settle::settle(&mut prog);
     promises::keep(&mut prog);
+    match_const::lower(&mut prog, &const_fn_names);
     renumber_preorder(&mut prog);
     Ok(prog)
 }
@@ -42,15 +44,21 @@ pub fn own_list_source(tokens: &[Token], wanted: &std::collections::BTreeSet<Str
 }
 
 /// The program exactly as somebody typed it, for tools that write it back.
-pub fn parse_as_written(tokens: &[Token]) -> Result<Program, Vec<ParseDiag>> {
+fn parse_as_written_with_const_fns(
+    tokens: &[Token],
+) -> Result<(Program, HashSet<String>), Vec<ParseDiag>> {
     let mut parser = Parser::new(tokens);
     let mut prog = parser.parse_program();
     if parser.diags.is_empty() {
         renumber_preorder(&mut prog);
-        Ok(prog)
+        Ok((prog, parser.const_fn_names))
     } else {
         Err(parser.diags)
     }
+}
+
+pub fn parse_as_written(tokens: &[Token]) -> Result<Program, Vec<ParseDiag>> {
+    parse_as_written_with_const_fns(tokens).map(|(prog, _)| prog)
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +103,7 @@ struct Parser<'a> {
     /// After `#floats(f32)` a float written without its kind means `f32`, so `0.5` needs no suffix.
     /// It holds from there on, up to the next `#floats`. `#floats(any)` ends it.
     plain_floats: Option<String>,
+    const_fn_names: HashSet<String>,
 }
 
 /// Where a name inside `{ }` in a text is in the file, so a message points at it and a fix changes it.
@@ -130,6 +139,7 @@ impl<'a> Parser<'a> {
             has_own_stdin: Self::has_own_stdin(tokens),
             seen_traits: HashSet::new(),
             plain_floats: None,
+            const_fn_names: HashSet::new(),
         }
     }
 
@@ -1423,13 +1433,19 @@ impl<'a> Parser<'a> {
             }
             Some(TokenKind::KwConst) => {
                 self.advance();
-                let (name, _) = self.expect_ident()?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let ty = self.parse_type()?;
-                self.expect(&TokenKind::Eq, "'='")?;
-                let value = self.parse_expr()?;
-                self.expect(&TokenKind::Semi, "';'")?;
-                ItemBody::Const { name, ty, value }
+                if matches!(self.peek(), Some(TokenKind::KwFn)) {
+                    let f = self.parse_fn_decl()?;
+                    self.const_fn_names.insert(f.sig.name.clone());
+                    ItemBody::Fn(f)
+                } else {
+                    let (name, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    let ty = self.parse_type()?;
+                    self.expect(&TokenKind::Eq, "'='")?;
+                    let value = self.parse_expr()?;
+                    self.expect(&TokenKind::Semi, "';'")?;
+                    ItemBody::Const { name, ty, value }
+                }
             }
             Some(TokenKind::KwType) => {
                 self.advance();
@@ -2935,6 +2951,34 @@ impl<'a> Parser<'a> {
                     span,
                     kind: PatternKind::Wildcard,
                 })
+            }
+            Some(TokenKind::Minus) => {
+                let minus_span = self.advance().expect("checked").span;
+                match self.peek().cloned() {
+                    Some(TokenKind::IntLit { value, suffix, raw }) => {
+                        let lit_span = self.advance().expect("checked").span;
+                        Ok(Pattern {
+                            id,
+                            span: minus_span.merge(lit_span),
+                            kind: PatternKind::Int {
+                                value,
+                                suffix,
+                                raw: format!("-{raw}"),
+                            },
+                        })
+                    }
+                    other => {
+                        let found = other
+                            .map(|k| format!("{k:?}"))
+                            .unwrap_or_else(|| "EOF".to_string());
+                        self.err(
+                            "E_PARSE_PATTERN",
+                            format!("expected integer literal after `-` in pattern, found {found}"),
+                            self.cur_span(),
+                        );
+                        Err(())
+                    }
+                }
             }
             Some(TokenKind::IntLit { value, suffix, raw }) => {
                 let span = self.advance().expect("checked").span;
@@ -5162,7 +5206,7 @@ impl<'a> Parser<'a> {
     }
 
     fn desugar_format_call_args(&mut self, callee: &Expr, mut args: Vec<Arg>) -> Result<Vec<Arg>, ()> {
-        if !Self::fills_in_text(callee) || args.len() != 1 || args[0].name.is_some() {
+        if !Self::fills_in_text(callee) || args.is_empty() || args.iter().any(|a| a.name.is_some()) {
             return Ok(args);
         }
         let str_span = args[0].value.span;
@@ -5172,6 +5216,187 @@ impl<'a> Parser<'a> {
         };
         if !raw.contains('{') && !raw.contains('}') {
             return Ok(args);
+        }
+        // When extra positional args are passed (e.g. println("{m} {sq(3)} {:.3}", x)),
+        // split `{...}` holes into inline expressions vs positional `{}`/`{:spec}` slots.
+        if args.len() > 1 {
+            let bytes = raw.as_bytes();
+            let mut i = 0usize;
+            let mut tmpl = String::with_capacity(raw.len());
+            let mut slot_exprs: Vec<(Option<String>, usize)> = Vec::new();
+            let mut has_inline = false;
+            let mut valid = true;
+            while i < bytes.len() {
+                if bytes[i] == b'{' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        tmpl.push_str("{{");
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    let start = i;
+                    let (mut db, mut dp, mut bk) = (0usize, 0usize, 0usize);
+                    let mut in_q: Option<u8> = None;
+                    let mut esc = false;
+                    let mut close = None;
+                    while i < bytes.len() {
+                        let c = bytes[i];
+                        if let Some(q) = in_q {
+                            if esc { esc = false; }
+                            else if c == b'\\' { esc = true; }
+                            else if c == q { in_q = None; }
+                            i += 1;
+                            continue;
+                        }
+                        match c {
+                            b'"' | b'\'' => in_q = Some(c),
+                            b'(' => dp += 1,
+                            b')' => dp = dp.saturating_sub(1),
+                            b'[' => bk += 1,
+                            b']' => bk = bk.saturating_sub(1),
+                            b'{' => db += 1,
+                            b'}' => {
+                                if db == 0 && dp == 0 && bk == 0 {
+                                    close = Some(i);
+                                    i += 1;
+                                    break;
+                                }
+                                db = db.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let Some(end) = close else { valid = false; break; };
+                    let inner = &raw[start..end];
+                    // Split at top-level single `:` (not `::`)
+                    let ib = inner.as_bytes();
+                    let (mut d2b, mut d2p, mut d2k) = (0usize, 0usize, 0usize);
+                    let mut in2: Option<u8> = None;
+                    let mut esc2 = false;
+                    let mut colon = None;
+                    let mut j = 0usize;
+                    while j < ib.len() {
+                        let c = ib[j];
+                        if let Some(q) = in2 {
+                            if esc2 { esc2 = false; }
+                            else if c == b'\\' { esc2 = true; }
+                            else if c == q { in2 = None; }
+                            j += 1;
+                            continue;
+                        }
+                        match c {
+                            b'"' | b'\'' => in2 = Some(c),
+                            b'(' => d2p += 1,
+                            b')' => d2p = d2p.saturating_sub(1),
+                            b'[' => d2k += 1,
+                            b']' => d2k = d2k.saturating_sub(1),
+                            b'{' => d2b += 1,
+                            b'}' => d2b = d2b.saturating_sub(1),
+                            b':' if d2b == 0 && d2p == 0 && d2k == 0 => {
+                                if j + 1 < ib.len() && ib[j + 1] == b':' {
+                                    j += 2;
+                                    continue;
+                                }
+                                colon = Some(j);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    let (epart, spart) = match colon {
+                        Some(k) => (inner[..k].trim(), &inner[k..]),
+                        None => (inner.trim(), ""),
+                    };
+                    tmpl.push('{');
+                    tmpl.push_str(spart);
+                    tmpl.push('}');
+                    if epart.is_empty() {
+                        slot_exprs.push((None, start));
+                    } else {
+                        has_inline = true;
+                        slot_exprs.push((Some(epart.to_string()), start));
+                    }
+                } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    tmpl.push_str("}}");
+                    i += 2;
+                } else {
+                    let ch = raw[i..].chars().next().expect("valid utf-8");
+                    tmpl.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !valid || !has_inline {
+                return Ok(args);
+            }
+            let pos_count = slot_exprs.iter().filter(|(e, _)| e.is_none()).count();
+            if pos_count != args.len() - 1 {
+                return Ok(args);
+            }
+            let mut tmpl_arg = args.remove(0);
+            tmpl_arg.value.kind = ExprKind::Literal(Literal::Str(tmpl));
+            let mut extra = args.into_iter();
+            let mut out_args = Vec::with_capacity(1 + slot_exprs.len());
+            out_args.push(tmpl_arg);
+            for (expr_opt, at) in slot_exprs {
+                if let Some(expr_src) = expr_opt {
+                    let sub_tokens = match phase_lexer::tokenize(str_span.file_id, &expr_src) {
+                        Ok(mut tokens) => {
+                            for token in &mut tokens {
+                                token.span = span_in_text(str_span, &raw, Some(at), token.span);
+                            }
+                            tokens
+                        }
+                        Err(e) => {
+                            self.err(
+                                "E_FORMAT_EXPR",
+                                format!("invalid expression `{expr_src}` in format string: {e}"),
+                                str_span,
+                            );
+                            return Err(());
+                        }
+                    };
+                    let mut sub = Parser::new(&sub_tokens);
+                    sub.has_own_stdin = self.has_own_stdin;
+                    sub.plain_floats = self.plain_floats.clone();
+                    let parsed = match sub.parse_expr() {
+                        Ok(e) => e,
+                        Err(()) => {
+                            let detail = sub
+                                .diags
+                                .first()
+                                .map(|d| d.message.clone())
+                                .unwrap_or_else(|| "syntax error".to_string());
+                            self.err(
+                                "E_FORMAT_EXPR",
+                                format!("invalid expression `{expr_src}` in format string: {detail}"),
+                                str_span,
+                            );
+                            return Err(());
+                        }
+                    };
+                    while sub.eat(&TokenKind::Semi).is_some() {}
+                    if !sub.at_eof() {
+                        self.err(
+                            "E_FORMAT_EXPR",
+                            format!("unexpected trailing tokens in format expression `{expr_src}`"),
+                            str_span,
+                        );
+                        return Err(());
+                    }
+                    let arg_id = self.alloc_id();
+                    out_args.push(Arg {
+                        id: arg_id,
+                        span: str_span,
+                        name: None,
+                        value: parsed,
+                    });
+                } else if let Some(pa) = extra.next() {
+                    out_args.push(pa);
+                }
+            }
+            return Ok(out_args);
         }
         let segments = match phase_ast::fmt_spec::parse_interpolated_string(&raw) {
             Ok(segs) => segs,
@@ -7001,6 +7226,32 @@ soa table Particles { x: f64, y: f64 }
             parse("use std::soa foo;\nfn main() -> i64 { 0 }\n").is_err(),
             "trailing garbage after use std::soa must fail closed"
         );
+    }
+
+    #[test]
+    fn test_parse_const_fn_and_forward_const_match_fold() {
+        let src = r#"
+const fn kind(n: i64) -> i64 { match n { LIMIT => 10i64, -2 => 30i64, _ => 20i64 } }
+const X: i64 = kind(5i64)
+const Y: i64 = kind(4i64)
+const Z: i64 = kind(-2i64)
+const LIMIT: i64 = 4i64
+fn main() { print_i64(X); print_i64(Y); print_i64(Z) }
+"#;
+        let tokens = tokenize(0, src).expect("lex ok");
+        let prog = parse_program(&tokens).expect("parse ok");
+        let mut vals = std::collections::HashMap::new();
+        for item in &prog.items {
+            if let ItemBody::Const { name, value, .. } = &item.body {
+                if let ExprKind::Literal(Literal::Int { value: v, .. }) = &value.kind {
+                    vals.insert(name.as_str(), *v);
+                }
+            }
+        }
+        assert_eq!(vals.get("X"), Some(&20));
+        assert_eq!(vals.get("Y"), Some(&10));
+        assert_eq!(vals.get("Z"), Some(&30));
+        assert_eq!(vals.get("LIMIT"), Some(&4));
     }
 
     #[test]

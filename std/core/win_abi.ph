@@ -44,6 +44,8 @@ extern "C" {
   fn HeapAlloc(heap: *mut u8, flags: u32, n: usize) -> *mut u8;
   fn HeapReAlloc(heap: *mut u8, flags: u32, p: *mut u8, n: usize) -> *mut u8;
   fn HeapFree(heap: *mut u8, flags: u32, p: *mut u8) -> i32;
+  fn HeapSize(heap: *mut u8, flags: u32, p: *u8) -> usize;
+  fn VirtualQuery(at: *u8, out: *mut u8, n: usize) -> usize;
   fn GetFileInformationByHandle(h: *mut u8, out: *mut u8) -> i32;
   fn GetFileInformationByHandleEx(h: *mut u8, what: i32, out: *mut u8, n: u32) -> i32;
   fn GetTempPathW(room: u32, out: *mut u8) -> u32;
@@ -165,39 +167,60 @@ fn give(at: usize) {
   if at != NONE { let _ = HeapFree(GetProcessHeap(), 0u32, at as *mut u8) }
 }
 
-// Memory a program asks for. All six calls belong together: `free` gets what any of them made, from
-// Phase or from the C files, which phasec sends here too. Windows lines memory up to 16 bytes at
-// most, so each piece carries 16 bytes in front of it: where it really starts, marked so `free` can
-// tell it from memory that somebody else's library made, and how long it is.
+// Memory a program asks for. An ordinary piece is a plain piece of the heap that every program on
+// Windows is given. The C library of Windows takes its own from the same heap, so Phase and C code,
+// ready-made libraries too, can grow and free what the other one made.
+//
+// Windows lines memory up to 16 bytes and no further. A piece that has to be lined up to more starts
+// somewhere inside a bigger one. The 16 bytes in front of it say where that one starts, twice: once
+// mixed with `MADE_HERE` and its own address, so `free` can tell it from an ordinary piece, and once
+// where `_aligned_free` of the C library looks. phasec sends `free` and `realloc` in linked C files
+// here (see `C_MEMORY` in crates/phase-codegen/src/windows.rs), so those know such a piece as well.
+// Only a separate DLL doesn't: it has to give one back with `_aligned_free`.
 
 const MADE_HERE: u64 = 5782993514372185137u64
-const FRONT: usize = 16usize
+const LINED_UP: usize = 16usize
+const PAGE: usize = 4096usize
+
+fn mark_of(raw: usize, at: usize) -> u64 { (raw as u64) ^ MADE_HERE ^ ((at as u64) << 7u64) }
 
 fn make(align: usize, n: usize, flags: u32) -> usize {
-  let line: usize = if align < FRONT { FRONT } else { align }
-  let spare: usize = if line == FRONT { FRONT } else { FRONT + line }
-  if n > 9223372036854775807usize - spare { return NONE }
-  let raw = HeapAlloc(GetProcessHeap(), flags, n + spare) as usize
+  if n > 9223372036854775807usize - 2147483648usize { return NONE }
+  if align <= LINED_UP { return HeapAlloc(GetProcessHeap(), flags, n) as usize }
+  let raw = HeapAlloc(GetProcessHeap(), flags, n + align + LINED_UP) as usize
   if raw == NONE { return NONE }
-  let at = (raw + FRONT + line - 1usize) & (BAD ^ (line - 1usize))
-  poke64(at - 16usize, (raw as u64) ^ MADE_HERE)
-  poke64(at - 8usize, n as u64)
+  let at = (raw + LINED_UP + align - 1usize) & (BAD ^ (align - 1usize))
+  poke64(at - 16usize, mark_of(raw, at))
+  poke64(at - 8usize, raw as u64)
   at
 }
 
-// Where the piece at `at` really starts, or 0 when it wasn't made here.
+// Whether the page that holds `at` is there and may be read.
+fn can_read(at: usize) -> bool {
+  let mut facts: [u64; 6] = [0u64; 6]
+  if VirtualQuery(at as *u8, &mut facts[0] as *mut u8, 48usize) == 0usize { return false }
+  let state = facts[4] & 4294967295u64
+  let protect = facts[4] >> 32u64
+  state == 4096u64 && protect != 0u64 && (protect & 257u64) == 0u64
+}
+
+// Where the bigger piece around `at` starts, or 0 when `at` is an ordinary piece.
 fn start_of(at: usize) -> usize {
-  let raw = (peek64(at - 16usize) ^ MADE_HERE) as usize
-  if raw < at && at - raw >= FRONT && at - raw <= 2147483648usize && raw % FRONT == 0usize { raw } else { NONE }
+  if at % (LINED_UP * 2usize) != 0usize { return NONE }
+  // What is in front of an ordinary piece belongs to the heap and can be read, unless the piece
+  // starts a page: then the page before it may be anybody's, or nobody's.
+  if at % PAGE == 0usize && !can_read(at - 16usize) { return NONE }
+  let raw = peek64(at - 8usize) as usize
+  if peek64(at - 16usize) == mark_of(raw, at) { raw } else { NONE }
 }
 
 fn is_power_of_two(n: usize) -> bool { n != 0usize && (n & (n - 1usize)) == 0usize }
 
-pub fn phase_win_malloc(n: usize) -> *mut u8 { make(FRONT, n, 0u32) as *mut u8 }
+pub fn phase_win_malloc(n: usize) -> *mut u8 { make(LINED_UP, n, 0u32) as *mut u8 }
 
 pub fn phase_win_calloc(count: usize, size: usize) -> *mut u8 {
   if size != 0usize && count > BAD / size { return NONE as *mut u8 }
-  make(FRONT, count * size, 8u32) as *mut u8
+  make(LINED_UP, count * size, 8u32) as *mut u8
 }
 
 pub fn phase_win_aligned_alloc(align: usize, n: usize) -> *mut u8 {
@@ -217,28 +240,22 @@ pub fn phase_win_free(p: *mut u8) {
   let at = p as usize
   if at == NONE { return }
   let raw = start_of(at)
-  // A library's own memory comes from the same heap, without the 16 bytes in front.
-  give(if raw == NONE { at } else { raw })
+  if raw == NONE { give(at); return }
+  // An ordinary piece may start right here next, so the mark has to go.
+  poke64(at - 16usize, 0u64)
+  give(raw)
 }
 
 pub fn phase_win_realloc(p: *mut u8, n: usize) -> *mut u8 {
   let at = p as usize
   if at == NONE { return phase_win_malloc(n) }
-  if n > 9223372036854775807usize - FRONT { return NONE as *mut u8 }
   let raw = start_of(at)
   if raw == NONE { return HeapReAlloc(GetProcessHeap(), 0u32, p, n) }
-  if at - raw == FRONT {
-    let moved = HeapReAlloc(GetProcessHeap(), 0u32, raw as *mut u8, n + FRONT) as usize
-    if moved == NONE { return NONE as *mut u8 }
-    poke64(moved, (moved as u64) ^ MADE_HERE)
-    poke64(moved + 8usize, n as u64)
-    return (moved + FRONT) as *mut u8
-  }
-  let fresh = make(FRONT, n, 0u32)
+  let fresh = make(LINED_UP, n, 0u32)
   if fresh == NONE { return NONE as *mut u8 }
-  let old = peek64(at - 8usize) as usize
+  let old = HeapSize(GetProcessHeap(), 0u32, raw as *u8) - (at - raw)
   let _ = memcpy(fresh as *mut u8, at as *u8, if old < n { old } else { n })
-  give(raw)
+  phase_win_free(p)
   fresh as *mut u8
 }
 

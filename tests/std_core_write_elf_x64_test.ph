@@ -355,6 +355,18 @@ fn main() -> i32 {
   let m_mmap_sc: str = "mir_module \"mmap_sc\" {\n  fn main() -> i32\n  {\n    bb0:\n      %0: i64 = const int 3\n      %1: i64 = const int 0\n      %2: i64 = call mmap_read_u8(%0, %1)\n      %3: i64 = call mmap_read_u32_le(%0, %1)\n      %4: i64 = call mmap_read_i64_le(%0, %1)\n      %5: i64 = binop add %2, %3\n      %6: i64 = binop add %5, %4\n      %7: i32 = cast %6 to i32\n      return %7\n  }\n}\n"
   if test_pos(m_mmap_sc, "phase runtime trap", "mmap_read_scalar", out_elf.as_flat_mut(), out_err.as_flat_mut(), in_buf.as_flat_mut()) { ok_cnt += 1i32 } else { fail_cnt += 1i32 }
 
+  // read_stdin_line + stdout_flush + stderr_flush (unbuffered syscalls + CRLF-stripping RT_READ_STDIN_LINE).
+  let m_stdio: str = "mir_module \"stdio_t\" {\n  fn main() -> i32\n  {\n    bb0:\n      region_enter r1\n      %0: u64 = const uint 8\n      %1: &mut [u8] = region_alloc r1 u8, %0\n      %2: i64 = call read_stdin_line(%1)\n      call stdout_flush()\n      call stderr_flush()\n      region_exit r1\n      %3: i32 = cast %2 to i32\n      return %3\n  }\n}\n"
+  if test_pos(m_stdio, "phase runtime trap", "cli_stdio_line_flush", out_elf.as_flat_mut(), out_err.as_flat_mut(), in_buf.as_flat_mut()) { ok_cnt += 1i32 } else { fail_cnt += 1i32 }
+
+  // mmap_read_f32 (RT_MMAP_READ_F32: 512B chunked SSE2 cvtss2sd loader with fd<=0/off<0/EOF guards).
+  let m_mf32: str = "mir_module \"mf32_t\" {\n  fn main() -> i32\n  {\n    bb0:\n      region_enter r1\n      %0: i64 = const int 3\n      %1: i64 = const int 0\n      %2: u64 = const uint 4\n      %3: &mut [f32] = region_alloc r1 f32, %2\n      %4: i64 = call mmap_read_f32(%0, %1, %3)\n      region_exit r1\n      %5: i32 = cast %4 to i32\n      return %5\n  }\n}\n"
+  if test_pos(m_mf32, "phase runtime trap", "mmap_read_f32", out_elf.as_flat_mut(), out_err.as_flat_mut(), in_buf.as_flat_mut()) { ok_cnt += 1i32 } else { fail_cnt += 1i32 }
+
+  // tensor_matmul_f32 (RT_TENSOR_MATMUL_F32: 8B-strided SSE2 f64->f32 GEMM with guards).
+  let m_mm: str = "mir_module \"mm_t\" {\n  fn main() -> i32\n  {\n    bb0:\n      region_enter r1\n      %0: u64 = const uint 4\n      %1: &mut [f32] = region_alloc r1 f32, %0\n      %2: &mut [f32] = region_alloc r1 f32, %0\n      %3: &mut [f32] = region_alloc r1 f32, %0\n      %4: u64 = const uint 2\n      %5: i32 = call tensor_matmul_f32(%1, %2, %3, %4, %4, %4)\n      region_exit r1\n      return %5\n  }\n}\n"
+  if test_pos(m_mm, "phase runtime trap", "tensor_matmul_f32", out_elf.as_flat_mut(), out_err.as_flat_mut(), in_buf.as_flat_mut()) { ok_cnt += 1i32 } else { fail_cnt += 1i32 }
+
   // Tiny output buffer -> ELF_ERR_OUT_FULL.
   let n_small: usize = str_to_buf(in_buf.as_flat_mut(), m1)
   let rc_small: i64 = compile_mir_to_elf_x64(&in_buf[0usize..n_small], &mut out_elf[0usize..64usize], out_err.as_flat_mut())

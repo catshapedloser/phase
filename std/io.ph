@@ -90,3 +90,46 @@ pub fn print_i64(x: i64) {
   }
   let _ = write_stdout_bytes(out.as_flat())
 }
+
+pub fn cli_arg_i64(idx: usize) -> Option<i64> {
+  let mut buf = tensor<u8>[64](0)
+  let got = cli_arg_bytes(idx, buf.as_flat_mut())
+  if got <= 0i64 || got > 64i64 {
+    return None
+  }
+  let n = got as usize
+  let mut i: usize = 0usize
+  let mut neg = false
+  if buf[0usize] == 45u8 {
+    neg = true
+    i = 1usize
+  } else if buf[0usize] == 43u8 {
+    i = 1usize
+  }
+  if i >= n {
+    return None
+  }
+  // Accumulate negatively so i64::MIN parses without overflowing.
+  let mut acc: i64 = 0i64
+  while i < n {
+    let b = buf[i]
+    if b < 48u8 || b > 57u8 {
+      return None
+    }
+    let d = (b - 48u8) as i64
+    if acc < -922337203685477580i64 || (acc == -922337203685477580i64 && d > 8i64) {
+      return None
+    }
+    acc = acc * 10i64 - d
+    i = i + 1usize
+  }
+  if neg {
+    Some(acc)
+  } else {
+    if acc == (-9223372036854775807i64 - 1i64) {
+      None
+    } else {
+      Some(0i64 - acc)
+    }
+  }
+}

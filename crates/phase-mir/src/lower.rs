@@ -1471,6 +1471,22 @@ impl<'a> FnBuilder<'a> {
                     .coerce_value(val, &val_ty, &target_ty, *id)
                     .map_err(|e| vec![e])?;
 
+                if let Some(bname) = binding_name {
+                    for inst in self.blocks[self.cur_bb].insts.iter_mut().rev() {
+                        if let MirOp::Mark {
+                            kind: MarkKind::Lin,
+                            value,
+                            ..
+                        } = &inst.op
+                        {
+                            if *value == val {
+                                if let Some(loc) = inst.loc.as_mut() {
+                                    loc.name = Some(bname.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
                 self.bind_let_pattern(pattern, val, &target_ty, *is_mut)?;
                 Ok(None)
             }
@@ -5788,6 +5804,14 @@ fn summarize_expr(expr: &Expr) -> String {
                 op.as_str(),
                 summarize_expr(rhs)
             )
+        }
+        ExprKind::Call { callee, args, .. } => {
+            let arg_strs: Vec<String> = args.iter().map(|a| summarize_expr(&a.value)).collect();
+            format!("{}({})", summarize_expr(callee), arg_strs.join(", "))
+        }
+        ExprKind::Index { target, indices } => {
+            let idx_strs: Vec<String> = indices.iter().map(summarize_expr).collect();
+            format!("{}[{}]", summarize_expr(target), idx_strs.join(", "))
         }
         _ => "contract".to_string(),
     }

@@ -3358,6 +3358,32 @@ fn rewrite_c_star_postinc(
 
 /// Rewrites `ptr != end` / `ptr == end` comparisons between two cursor aliases
 /// sharing the same root slice into byte-offset comparisons.
+fn replace_ident_bounded(s: &mut String, pat: &str, repl: &str) {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(s.len());
+    let mut idx = 0usize;
+    let bytes = s.as_bytes();
+    while let Some(rel) = s[idx..].find(pat) {
+        let start = idx + rel;
+        let end = start + pat.len();
+        let left_ok = start == 0 || !is_ident(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if left_ok && right_ok {
+            out.push_str(&s[idx..start]);
+            out.push_str(repl);
+            idx = end;
+        } else {
+            out.push_str(&s[idx..start + 1]);
+            idx = start + 1;
+        }
+    }
+    if idx == 0 {
+        return;
+    }
+    out.push_str(&s[idx..]);
+    *s = out;
+}
+
 fn rewrite_c_cursor_cmp(line: &str, aliases: &BTreeMap<String, SliceAlias>) -> String {
     let mut s = line.to_string();
     let mut names: Vec<String> = aliases.keys().cloned().collect();
@@ -3379,21 +3405,71 @@ fn rewrite_c_cursor_cmp(line: &str, aliases: &BTreeMap<String, SliceAlias>) -> S
             if !alb.is_cursor || ala.root != alb.root {
                 continue;
             }
-            for op in ["!=", "=="] {
+            for op in ["!=", "==", "<=", ">=", "<", ">"] {
+                let repl = format!("__mig_off_{a} {op} __mig_off_{b}");
                 let pat = format!("{a} {op} {b}");
-                if s.contains(&pat) {
-                    let repl = format!("__mig_off_{a} {op} __mig_off_{b}");
-                    s = s.replace(&pat, &repl);
-                }
+                replace_ident_bounded(&mut s, &pat, &repl);
                 let pat_tight = format!("{a}{op}{b}");
-                if s.contains(&pat_tight) {
-                    let repl = format!("__mig_off_{a} {op} __mig_off_{b}");
-                    s = s.replace(&pat_tight, &repl);
+                replace_ident_bounded(&mut s, &pat_tight, &repl);
+            }
+            // Also rewrite `a + k <op> b` / `a - k <op> b` when both are cursors on the same slice.
+            for op in ["!=", "==", "<=", ">=", "<", ">"] {
+                let op_pad = format!(" {op} {b}");
+                if let Some(pos) = s.find(&op_pad) {
+                    let after_ok = pos + op_pad.len() == s.len()
+                        || !s.as_bytes()[pos + op_pad.len()].is_ascii_alphanumeric()
+                            && s.as_bytes()[pos + op_pad.len()] != b'_';
+                    if after_ok {
+                        let lhs_slice = &s[..pos];
+                        let lhs_start = lhs_slice
+                            .rfind(|c: char| c == '(' || c == '{' || c == ';' || c == ',')
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        let lhs_expr = lhs_slice[lhs_start..].trim();
+                        let lhs_expr_clean = lhs_expr
+                            .strip_prefix("while ")
+                            .or_else(|| lhs_expr.strip_prefix("if "))
+                            .unwrap_or(lhs_expr)
+                            .trim();
+                        if let Some((base, ptr_op, off)) = split_c_ptr_add_sub(lhs_expr_clean) {
+                            if base == a && !off.is_empty() {
+                                let off_expr = if ala.stride == 1 {
+                                    format!("({off}) as usize")
+                                } else {
+                                    format!("(({off}) as usize) * {}usize", ala.stride)
+                                };
+                                let old_full = format!("{lhs_expr_clean}{op_pad}");
+                                let new_full = format!("__mig_off_{a} {ptr_op} ({off_expr}) {op} __mig_off_{b}");
+                                replace_ident_bounded(&mut s, &old_full, &new_full);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     s
+}
+
+/// Strips a `base + offset` or `base - offset` expression at top-level `+`/`-` (respecting parentheses).
+fn split_c_ptr_add_sub(expr: &str) -> Option<(&str, char, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            b'+' | b'-' if depth == 0 && i > 0 => {
+                let l = expr[..i].trim();
+                let r = expr[i + 1..].trim();
+                if !l.is_empty() && !r.is_empty() {
+                    return Some((l, b as char, r));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Strips a `base + offset` expression at top-level `+` (respecting parentheses).
@@ -3464,6 +3540,232 @@ fn rewrite_c_shift_rhs_cast(expr: &str, ty: &str, var_types: &BTreeMap<String, S
     s
 }
 
+/// Splits `expr` on single-char top-level binary operators (respecting `()`, `[]`, `""`).
+/// When `single_only` is true, ignores doubled operators (`||`, `&&`, `<<`, `>>`, `==`, `!=`, `<=`, `>=`).
+fn split_top_level_ops<'a>(expr: &'a str, ops: &[u8]) -> Vec<(Option<u8>, &'a str)> {
+    let bytes = expr.as_bytes();
+    let mut depth_p = 0i32;
+    let mut depth_b = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut pending_op: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth_p += 1,
+            b')' => depth_p = (depth_p - 1).max(0),
+            b'[' => depth_b += 1,
+            b']' => depth_b = (depth_b - 1).max(0),
+            _ if depth_p == 0 && depth_b == 0 && ops.contains(&b) => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+                // Skip doubled operators (`||`, `&&`), compound assign (`+=`, `|=`, etc.).
+                let is_doubled = (b == b'|' && (prev == b'|' || next == b'|'))
+                    || (b == b'&' && (prev == b'&' || next == b'&'))
+                    || next == b'=';
+                // Skip unary `+`/`-` at start of expression or immediately after another operator/paren.
+                let is_unary = if b == b'-' || b == b'+' {
+                    let before = expr[start..i].trim();
+                    before.is_empty()
+                        || before.ends_with(['(', '[', ',', '+', '-', '*', '/', '%', '^', '|', '&', '~', '!', '<', '>', '='])
+                } else {
+                    false
+                };
+                if !is_doubled && !is_unary {
+                    let seg = expr[start..i].trim();
+                    if !seg.is_empty() {
+                        out.push((pending_op, seg));
+                    }
+                    pending_op = Some(b);
+                    start = i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = expr[start..].trim();
+    if !tail.is_empty() {
+        out.push((pending_op, tail));
+    }
+    out
+}
+
+/// Splits `expr` on top-level `<<` / `>>` shifts (not `<<=`, `>>=`).
+fn split_top_level_shift(expr: &str) -> Option<(&str, &str, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth_p = 0i32;
+    let mut depth_b = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut last: Option<(usize, &str)> = None;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth_p += 1,
+            b')' => depth_p = (depth_p - 1).max(0),
+            b'[' => depth_b += 1,
+            b']' => depth_b = (depth_b - 1).max(0),
+            b'<' if depth_p == 0 && depth_b == 0 && bytes[i + 1] == b'<' => {
+                if i + 2 >= bytes.len() || bytes[i + 2] != b'=' {
+                    last = Some((i, "<<"));
+                    i += 2;
+                    continue;
+                }
+            }
+            b'>' if depth_p == 0 && depth_b == 0 && bytes[i + 1] == b'>' => {
+                if i + 2 >= bytes.len() || bytes[i + 2] != b'=' {
+                    last = Some((i, ">>"));
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let (pos, op) = last?;
+    let l = expr[..pos].trim();
+    let r = expr[pos + 2..].trim();
+    if l.is_empty() || r.is_empty() {
+        None
+    } else {
+        Some((l, op, r))
+    }
+}
+
+/// Recursively wraps C/C++ unsigned (`u32`/`u64`) modular `+`, `-`, `*`, and unary `-`
+/// operators in `wrapping_add` / `wrapping_sub` / `wrapping_mul` while respecting
+/// precedence, parentheses, shifts, casts, and slice-index brackets.
+fn wrap_c_unsigned_expr(expr: &str, ty: &str) -> String {
+    let t = expr.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    // Leave boolean/comparison expressions alone.
+    if t.contains("==") || t.contains("!=") || t.contains("&&") || t.contains("||") {
+        return t.to_string();
+    }
+    // 1. Bitwise OR `|`
+    let ors = split_top_level_ops(t, &[b'|']);
+    if ors.len() > 1 {
+        return ors
+            .into_iter()
+            .map(|(_, seg)| wrap_c_unsigned_expr(seg, ty))
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    // 2. Bitwise XOR `^`
+    let xors = split_top_level_ops(t, &[b'^']);
+    if xors.len() > 1 {
+        return xors
+            .into_iter()
+            .map(|(_, seg)| wrap_c_unsigned_expr(seg, ty))
+            .collect::<Vec<_>>()
+            .join(" ^ ");
+    }
+    // 3. Bitwise AND `&`
+    let ands = split_top_level_ops(t, &[b'&']);
+    if ands.len() > 1 {
+        return ands
+            .into_iter()
+            .map(|(_, seg)| wrap_c_unsigned_expr(seg, ty))
+            .collect::<Vec<_>>()
+            .join(" & ");
+    }
+    // 4. Shifts `<<`, `>>`
+    if let Some((sl, op, sr)) = split_top_level_shift(t) {
+        return format!(
+            "{} {op} {}",
+            wrap_c_unsigned_expr(sl, ty),
+            wrap_c_unsigned_expr(sr, ty)
+        );
+    }
+    // 5. Additive `+`, `-`
+    let adds = split_top_level_ops(t, &[b'+', b'-']);
+    if adds.len() > 1 {
+        let mut iter = adds.into_iter();
+        let (_, first) = iter.next().unwrap();
+        let mut acc = wrap_c_unsigned_expr(first, ty);
+        for (op, seg) in iter {
+            let rhs = wrap_c_unsigned_expr(seg, ty);
+            let f = if op == Some(b'-') { "wrapping_sub" } else { "wrapping_add" };
+            acc = format!("{f}({acc}, {rhs})");
+        }
+        return acc;
+    }
+    // 6. Multiplicative `*`
+    let muls = split_top_level_ops(t, &[b'*']);
+    if muls.len() > 1 {
+        let mut iter = muls.into_iter();
+        let (_, first) = iter.next().unwrap();
+        let mut acc = wrap_c_unsigned_expr(first, ty);
+        for (_, seg) in iter {
+            let rhs = wrap_c_unsigned_expr(seg, ty);
+            acc = format!("wrapping_mul({acc}, {rhs})");
+        }
+        return acc;
+    }
+    // 7. Unary negation `-x` on unsigned integer -> `wrapping_sub(0u32, x)`.
+    if let Some(rest) = t.strip_prefix('-') {
+        let inner = rest.trim();
+        if !inner.is_empty() {
+            return format!("wrapping_sub(0{ty}, {})", wrap_c_unsigned_expr(inner, ty));
+        }
+    }
+    // 8. Fully parenthesized expression `(inner)`.
+    if t.starts_with('(') && t.ends_with(')') {
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        let bytes = t.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 && idx + 1 < bytes.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all {
+            let inner = &t[1..t.len() - 1];
+            let wrapped = wrap_c_unsigned_expr(inner, ty);
+            return format!("({wrapped})");
+        }
+    }
+    t.to_string()
+}
+
 fn rewrite_c_wrap_compound(line: &str, var_types: &BTreeMap<String, String>) -> String {
     let indent_len = line.len() - line.trim_start().len();
     let pad = &line[..indent_len];
@@ -3498,10 +3800,15 @@ fn rewrite_c_wrap_compound(line: &str, var_types: &BTreeMap<String, String>) -> 
                 let vname = vname.trim();
                 let vty = vty.trim();
                 let rv = rhs.trim();
-                if matches!(vty, "u32" | "u64") && (rv.contains(">>") || rv.contains("<<")) {
-                    let shifted = rewrite_c_shift_rhs_cast(rv, vty, var_types);
-                    if shifted != rv {
-                        return format!("{pad}{kw} {vname}: {vty} = {shifted}");
+                if matches!(vty, "u32" | "u64") {
+                    let base_rv = if rv.contains(">>") || rv.contains("<<") {
+                        rewrite_c_shift_rhs_cast(rv, vty, var_types)
+                    } else {
+                        rv.to_string()
+                    };
+                    let wrapped = wrap_c_unsigned_expr(&base_rv, vty);
+                    if wrapped != rv {
+                        return format!("{pad}{kw} {vname}: {vty} = {wrapped}");
                     }
                 }
             }
@@ -3546,11 +3853,14 @@ fn rewrite_c_wrap_compound(line: &str, var_types: &BTreeMap<String, String>) -> 
                             }
                         }
                     }
-                    if rv.contains(">>") || rv.contains("<<") {
-                        let shifted = rewrite_c_shift_rhs_cast(rv, ty, var_types);
-                        if shifted != rv {
-                            return format!("{pad}{lv} = {shifted}");
-                        }
+                    let base_rv = if rv.contains(">>") || rv.contains("<<") {
+                        rewrite_c_shift_rhs_cast(rv, ty, var_types)
+                    } else {
+                        rv.to_string()
+                    };
+                    let wrapped = wrap_c_unsigned_expr(&base_rv, ty);
+                    if wrapped != rv {
+                        return format!("{pad}{lv} = {wrapped}");
                     }
                 }
             }
@@ -3904,8 +4214,8 @@ fn postprocess_cpp_safe_slices_and_overloads(
                             );
                             continue;
                         }
-                        // Pointer-arithmetic end-pointer declaration: `let mut end: &[u64] = data + (len / 8)`
-                        if let Some((base, off)) = split_c_ptr_add(rhs.trim()) {
+                        // Pointer-arithmetic end/limit pointer declaration: `let mut end: &[u64] = data + (len / 8)` or `limit = end - 16`.
+                        if let Some((base, op, off)) = split_c_ptr_add_sub(rhs.trim()) {
                             if let Some(al) = aliases.get(base).cloned() {
                                 let base_off = if al.is_cursor {
                                     format!("__mig_off_{base}")
@@ -3916,9 +4226,9 @@ fn postprocess_cpp_safe_slices_and_overloads(
                                 };
                                 let stride = al.stride;
                                 let init_expr = if stride == 1 {
-                                    format!("{base_off} + (({off}) as usize)")
+                                    format!("{base_off} {op} (({off}) as usize)")
                                 } else {
-                                    format!("{base_off} + ((({off}) as usize) * {stride}usize)")
+                                    format!("{base_off} {op} ((({off}) as usize) * {stride}usize)")
                                 };
                                 new_lines.push(format!("{pad}let mut __mig_off_{vname}: usize = {init_expr}"));
                                 slice_names.insert(vname.to_string());
@@ -10712,6 +11022,51 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
         }
     }
 
+    // Pass 1c: promote untyped 1-param callbacks passed via `key=<fn>` to `i64 -> i64`.
+    let mut key_cb_fns: BTreeSet<String> = BTreeSet::new();
+    for rf in &raw_fns {
+        for (_, code) in &rf.raw_body {
+            let Some(kpos) = code.find("key=") else {
+                continue;
+            };
+            let after = code[kpos + 4..].trim_start();
+            let end_ident = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let cand = &after[..end_ident];
+            if !cand.is_empty() && cand != "None" && fn_sigs.contains_key(cand) {
+                key_cb_fns.insert(cand.to_string());
+            }
+        }
+    }
+    for cb_name in key_cb_fns {
+        let has_float = raw_fns
+            .iter()
+            .find(|rf| rf.fname == cb_name)
+            .is_some_and(|rf| {
+                rf.raw_body.iter().any(|(_, c)| {
+                    let b = c.as_bytes();
+                    (1..b.len().saturating_sub(1))
+                        .any(|i| b[i] == b'.' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit())
+                })
+            });
+        if has_float {
+            continue;
+        }
+        if let Some(sig) = fn_sigs.get_mut(&cb_name) {
+            if sig.params.len() == 1
+                && sig.raw_params.iter().all(|p| p.annot.is_none())
+                && sig.params[0].1 == MType::F64
+                && sig.ret_ty == MType::F64
+            {
+                let pname = sig.params[0].0.clone();
+                sig.params[0].1 = MType::I64;
+                sig.ret_ty = MType::I64;
+                sig.is_seq_int = true;
+                sig.int_params.insert(pname);
+            }
+        }
+    }
     // Pass 2: lower each function body.
     for rf in raw_fns {
         if let Some(mfn) = try_lower_py_kway_merge(&rf) {
@@ -11213,6 +11568,7 @@ fn parse_python_module(src: &str) -> Result<MigratedModule, String> {
                                     || rhs_t.starts_with("__py_floormod(")
                                     || rhs_t.starts_with("__py_ipow(")
                                     || (sig.is_seq_int
+                                        && !r_ph.contains("..")
                                         && (rhs_t.contains(">>")
                                             || rhs_t.contains("<<")
                                             || rhs_t.contains('+')
@@ -13049,6 +13405,110 @@ uint32_t use_nt(const uint32_t * p) { return getblock(p); }
         assert!(out_nt.contains("0x55aa55aa"), "{out_nt}");
         assert!(out_nt.contains("pub fn getblock_u32"), "{out_nt}");
         assert!(out_nt.contains("pub fn getblock_u64"), "{out_nt}");
+    }
+
+    #[test]
+    fn c_cursor_cmp_relational_and_word_boundary() {
+        let src = r#"
+#include <stdint.h>
+uint32_t djb2_hash(const void* key, int len) {
+    const uint8_t* p = (const uint8_t*)key;
+    const uint8_t* end = p + len;
+    uint32_t h = 5381u;
+    while (p < end) {
+        h = ((h << 5) + h) + (uint32_t)(*p++);
+    }
+    return h;
+}
+"#;
+        let m = parse_c_or_cpp_module(src, SrcLang::Cpp).expect("djb2 parses");
+        let out = emit_phase_from_migrated(&m, "djb2.cpp");
+        assert!(out.contains("__mig_off_p < __mig_off_end"), "{out}");
+        assert!(out.contains("key[__mig_off_p]"), "{out}");
+        assert!(out.contains("__mig_off_p += 1usize"), "{out}");
+
+        // Word-boundary check: short cursor name `p` must not match inside `tmp < end` or `p < end_idx`.
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "p".to_string(),
+            SliceAlias {
+                root: "key".to_string(),
+                init_off: "__mig_off_p".to_string(),
+                elem: MType::U8,
+                is_cursor: true,
+                stride: 1,
+                from_param: false,
+            },
+        );
+        aliases.insert(
+            "end".to_string(),
+            SliceAlias {
+                root: "key".to_string(),
+                init_off: "__mig_off_end".to_string(),
+                elem: MType::U8,
+                is_cursor: true,
+                stride: 1,
+                from_param: false,
+            },
+        );
+        assert_eq!(rewrite_c_cursor_cmp("while p < end {", &aliases), "while __mig_off_p < __mig_off_end {");
+        assert_eq!(rewrite_c_cursor_cmp("while p<=end {", &aliases), "while __mig_off_p <= __mig_off_end {");
+        assert_eq!(rewrite_c_cursor_cmp("while tmp < end {", &aliases), "while tmp < end {");
+        assert_eq!(rewrite_c_cursor_cmp("while p < end_idx {", &aliases), "while p < end_idx {");
+        assert_eq!(rewrite_c_cursor_cmp("while end > p {", &aliases), "while __mig_off_end > __mig_off_p {");
+    }
+
+    #[test]
+    fn c_unsigned_modular_wrap_expr() {
+        assert_eq!(
+            wrap_c_unsigned_expr("(h << 5) + h + key[__mig_off_p] as u32", "u32"),
+            "wrapping_add(wrapping_add((h << 5), h), key[__mig_off_p] as u32)"
+        );
+        assert_eq!(
+            wrap_c_unsigned_expr("-(crc & 1u32)", "u32"),
+            "wrapping_sub(0u32, (crc & 1u32))"
+        );
+        assert_eq!(
+            wrap_c_unsigned_expr("h ^ t * 0x85ebca6bu32", "u32"),
+            "h ^ wrapping_mul(t, 0x85ebca6bu32)"
+        );
+        assert_eq!(
+            wrap_c_unsigned_expr("key[i as usize] as u32 + (h << 6) + (h << 16) - h", "u32"),
+            "wrapping_sub(wrapping_add(wrapping_add(key[i as usize] as u32, (h << 6)), (h << 16)), h)"
+        );
+        // Must not disturb slice-index arithmetic inside brackets.
+        assert_eq!(
+            wrap_c_unsigned_expr("key[(i * 4 + 1) as usize] as u32", "u32"),
+            "key[(i * 4 + 1) as usize] as u32"
+        );
+    }
+
+    #[test]
+    fn c_ptr_sub_cursor_and_offset_cmp() {
+        let src = r#"
+#include <stdint.h>
+uint32_t sum_tail(const void* key, int len) {
+    const uint8_t* p = (const uint8_t*)key;
+    const uint8_t* end = p + len;
+    uint32_t acc = 0u;
+    if (len >= 16) {
+        const uint8_t* limit = end - 16;
+        while (p <= limit) {
+            acc += (uint32_t)(*p++);
+        }
+    }
+    while (p + 4 <= end) {
+        acc += (uint32_t)p[0];
+        p += 4;
+    }
+    return acc;
+}
+"#;
+        let m = parse_c_or_cpp_module(src, SrcLang::Cpp).expect("sum_tail parses");
+        let out = emit_phase_from_migrated(&m, "sum_tail.cpp");
+        assert!(out.contains("let mut __mig_off_limit: usize = __mig_off_end - ((16) as usize)"), "{out}");
+        assert!(out.contains("__mig_off_p <= __mig_off_limit"), "{out}");
+        assert!(out.contains("__mig_off_p + ((4) as usize) <= __mig_off_end"), "{out}");
     }
 
     #[test]

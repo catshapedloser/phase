@@ -499,15 +499,7 @@ pub fn sha256(data: &[u8], len: usize, out: &mut [u8]) {
 
 // ---- 8. CRC-32 (IEEE) & CRC-32C (Castagnoli) ----
 fn load64_le_crc(data: &[u8], off: usize) -> u64 {
-    let b0: u64 = data[off] as u64
-    let b1: u64 = (data[off + 1usize] as u64) << 8u64
-    let b2: u64 = (data[off + 2usize] as u64) << 16u64
-    let b3: u64 = (data[off + 3usize] as u64) << 24u64
-    let b4: u64 = (data[off + 4usize] as u64) << 32u64
-    let b5: u64 = (data[off + 5usize] as u64) << 40u64
-    let b6: u64 = (data[off + 6usize] as u64) << 48u64
-    let b7: u64 = (data[off + 7usize] as u64) << 56u64
-    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+  load_le64(data, off)
 }
 
 pub fn crc32(data: &[u8], len: usize) -> u32 {

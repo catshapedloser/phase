@@ -426,9 +426,7 @@ fn swar_eq_splat(word: u64, splat: u64) -> u64 {
 }
 
 fn swar_pack8(buf: &[u8], off: usize) -> u64 {
-  let a = (buf[off] as u64) | ((buf[off + 1usize] as u64) << 8u64) | ((buf[off + 2usize] as u64) << 16u64) | ((buf[off + 3usize] as u64) << 24u64)
-  let b = ((buf[off + 4usize] as u64) << 32u64) | ((buf[off + 5usize] as u64) << 40u64) | ((buf[off + 6usize] as u64) << 48u64) | ((buf[off + 7usize] as u64) << 56u64)
-  a | b
+  load_le64(buf, off)
 }
 
 fn swar_compact_hi_bits(m: u64) -> u64 {

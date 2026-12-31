@@ -25,11 +25,16 @@ fn can_run() -> bool {
 }
 
 fn build(src: &Path, exe: &Path) {
+    build_with(src, exe, &[]);
+}
+
+fn build_with(src: &Path, exe: &Path, more: &[&str]) {
     let out = Command::new(env!("CARGO_BIN_EXE_phasec"))
         .args(["build", "--target", "windows"])
         .arg(src)
         .arg("-o")
         .arg(exe)
+        .args(more)
         .env("PHASE_HOME", root())
         .output()
         .unwrap();
@@ -108,6 +113,117 @@ fn main() -> i32 {
     );
 }
 
+/// Phase and C code that somebody brings along hand each other memory, both ways.
+#[test]
+fn c_code_can_grow_and_free_memory_from_phase() {
+    if !can_run() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (file, c, exe) = (dir.path().join("p.ph"), dir.path().join("lib.c"), dir.path().join("p.exe"));
+    std::fs::write(
+        &c,
+        r#"#include <malloc.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+/* What a ready-made DLL gets: the C library's own calls, past the names this program was linked with. */
+typedef void *(*grow_fn)(void *, size_t);
+typedef void (*free_fn)(void *);
+static void *from_dll(const char *name) {
+  return (void *)GetProcAddress(LoadLibraryA("ucrtbase.dll"), name);
+}
+/* Windows gives the C library the heap of the program. Wine gives it one of its own, so there the
+   parts with a DLL can't be tried. */
+int64_t dll_shares_heap(void) { return ((void *(*)(void))from_dll("_get_heap_handle"))() == (void *)GetProcessHeap(); }
+/* Wine's `free` says nothing about a piece it doesn't know, so ask the heap itself first. */
+static int known(void *p) { return HeapValidate(GetProcessHeap(), 0, p) != 0; }
+static int all(unsigned char *p, int c, size_t n) { for (size_t i = 0; i < n; i++) if (p[i] != c) return 0; return 1; }
+int64_t c_grow(unsigned char *p, size_t n) {
+  memset(p, 7, n);
+  unsigned char *q = realloc(p, n * 3);
+  if (!q || !known(q) || !all(q, 7, n)) return 1;
+  memset(q, 8, n * 3);
+  free(q);
+  return 0;
+}
+int64_t c_free(unsigned char *p, size_t n) { memset(p, 7, n); free(p); return 0; }
+int64_t dll_grow_and_free(unsigned char *p, size_t n) {
+  if (!known(p)) return 1;
+  memset(p, 7, n);
+  unsigned char *q = ((grow_fn)from_dll("realloc"))(p, n * 3);
+  if (!q || !all(q, 7, n)) return 1;
+  ((free_fn)from_dll("free"))(q);
+  return 0;
+}
+/* The one way C on Windows gives back memory that is lined up to more than 16 bytes. */
+int64_t dll_free_lined_up(unsigned char *p, size_t n) { memset(p, 7, n); ((free_fn)from_dll("_aligned_free"))(p); return 0; }
+unsigned char *c_make(size_t n) { unsigned char *p = malloc(n); memset(p, 9, n); return p; }
+unsigned char *dll_make(size_t n) { unsigned char *p = ((void *(*)(size_t))from_dll("malloc"))(n); memset(p, 9, n); return p; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &file,
+        r#"extern "C" {
+  fn malloc(n: usize) -> *mut u8;
+  fn calloc(n: usize, s: usize) -> *mut u8;
+  fn realloc(p: *mut u8, n: usize) -> *mut u8;
+  fn aligned_alloc(a: usize, n: usize) -> *mut u8;
+  fn free(p: *mut u8);
+  fn c_grow(p: *mut u8, n: usize) -> i64;
+  fn c_free(p: *mut u8, n: usize) -> i64;
+  fn dll_grow_and_free(p: *mut u8, n: usize) -> i64;
+  fn dll_free_lined_up(p: *mut u8, n: usize) -> i64;
+  fn c_make(n: usize) -> *mut u8;
+  fn dll_make(n: usize) -> *mut u8;
+  fn dll_shares_heap() -> i64;
+}
+fn main() -> i32 {
+  let mut bad: [i64; 5] = [0i64; 5]
+  let dll = dll_shares_heap() == 1i64
+  for round in 0usize..200usize {
+    let n: usize = 1usize + round * round * 37usize
+    bad[0] += c_grow(malloc(n), n) + c_grow(calloc(n, 2usize), n)
+    bad[1] += c_free(malloc(n), n) + c_free(calloc(n, 2usize), n) + c_free(realloc(malloc(3usize), n), n)
+    if dll { bad[2] += dll_grow_and_free(malloc(n), n) + dll_grow_and_free(realloc(malloc(3usize), n), n) }
+    let mut align: usize = 32usize
+    while align <= 65536usize {
+      let size: usize = (n + align - 1usize) / align * align
+      bad[3] += c_free(aligned_alloc(align, size), size) + c_grow(aligned_alloc(align, size), size)
+      if dll { bad[3] += dll_free_lined_up(aligned_alloc(align, size), size) }
+      // An ordinary piece can now start where a lined up one did.
+      free(malloc(size))
+      align = align * 4usize
+    }
+    let ours = realloc(c_make(n), n * 2usize)
+    if n > 1usize && (unsafe { *((ours as usize + n - 1usize) as *u8) }) != 9u8 { bad[4] += 1i64 }
+    free(ours)
+    free(c_make(n))
+    if dll {
+      free(realloc(dll_make(n), n * 2usize))
+      free(dll_make(n))
+    }
+  }
+  println("{bad[0]} {bad[1]} {bad[2]} {bad[3]} {bad[4]} dll {dll}")
+  0i32
+}
+"#,
+    )
+    .unwrap();
+    build_with(&file, &exe, &["--link-c", c.to_str().unwrap()]);
+    let out = run(&exe, &[], dir.path());
+    let said = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    println!("a DLL {}", if said.contains("dll true") { "was tried too" } else { "could not be tried: Wine" });
+    assert!(
+        out.status.success() && (said.trim() == "0 0 0 0 0 dll true" || (!cfg!(windows) && said.trim() == "0 0 0 0 0 dll false")),
+        "C grows, C frees, a DLL does both, lined up memory, memory from C: {said}{:?} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn a_setting_keeps_its_exact_value_or_says_no() {
     if !can_run() {
@@ -179,6 +295,17 @@ fn cpio_of(entries: &[(&str, u32, &str)]) -> Vec<u8> {
         out.resize(out.len().next_multiple_of(4), 0);
         all.extend(out);
     }
+    all
+}
+
+/// A tar archive with links (mode 0o120777, the text says where to) and files, like `cpio_of`.
+fn tar_of(entries: &[(&str, u32, &str)]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for (name, mode, text) in entries {
+        let one = tar(name, (*mode == 0o120777).then_some(*text));
+        all.extend_from_slice(&one[..one.len() - 1024]);
+    }
+    all.resize(all.len() + 1024, 0);
     all
 }
 
@@ -271,6 +398,56 @@ fn unpacking_stays_inside_the_folder() {
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// Links that an archive brings. Only real Windows can say something here: Wine says that it made a
+/// link, and there is none.
+#[cfg(windows)]
+#[test]
+fn links_from_an_archive_are_made_and_lead_nowhere_else() {
+    let bin = tempfile::tempdir().unwrap();
+    if let Err(no) = std::os::windows::fs::symlink_file("there", bin.path().join("try")) {
+        println!("skipped: this account may not make links: {no}");
+        return;
+    }
+    type Make = fn(&[(&str, u32, &str)]) -> Vec<u8>;
+    let mut tried = Vec::new();
+    for (tool, make, args) in [
+        ("tar", tar_of as Make, &["-xf", "it"][..]),
+        ("cpio", cpio_of, &["-i", "-d", "-I", "it"]),
+        ("pack", tar_of, &["unpack", "it", "."]),
+    ] {
+        let src = root().join(format!("apps/phase_{tool}/phase_{tool}.ph"));
+        if !src.exists() {
+            continue;
+        }
+        let exe = bin.path().join(format!("{tool}.exe"));
+        build(&src, &exe);
+        let unpack = |entries: &[(&str, u32, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let inside = dir.path().join("inside");
+            std::fs::create_dir(&inside).unwrap();
+            std::fs::write(inside.join("it"), make(entries)).unwrap();
+            let out = run(&exe, args, &inside);
+            (dir, inside, format!("{tool} {entries:?}: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr)))
+        };
+        let (_dir, inside, said) = unpack(&[("real.txt", 0o100644, "hello"), ("way", 0o120777, "real.txt")]);
+        let kind = std::fs::symlink_metadata(inside.join("way")).map(|m| m.file_type().is_symlink());
+        assert!(kind.as_ref().is_ok_and(|link| *link), "no link was made: {kind:?} {said}");
+        assert_eq!(std::fs::read(inside.join("way")).unwrap(), b"hello", "{said}");
+        for entries in [
+            [("l", 0o120777, ".."), ("l/out.txt", 0o100644, "hello")],
+            [("l", 0o120777, "..\\"), ("l\\out.txt", 0o100644, "hello")],
+            [("l", 0o120777, "../out.txt"), ("l", 0o100644, "hello")],
+            [("L", 0o120777, "../out.txt"), ("l", 0o100644, "hello")],
+        ] {
+            let (dir, _inside, said) = unpack(&entries);
+            assert!(!dir.path().join("out.txt").exists(), "wrote outside the folder: {said}");
+        }
+        tried.push(tool);
+    }
+    println!("links tried with {tried:?}");
+    assert!(tried.contains(&"tar"));
 }
 
 /// The same way out on a Mac and Linux: the archive makes a link, then writes a file through it.

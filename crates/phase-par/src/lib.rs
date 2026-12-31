@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+mod gpu_stencil;
+pub use gpu_stencil::{plan_gpu_batch, GpuBatchPass, GpuBatchPlan, GpuJacobi4KernelPlan, GpuStencil2DKernelPlan};
 
 use phase_ast::*;
 use phase_egraph::{ExecutionTarget, HardwareCostModel, OptimizationPlan, ReduceKind};
@@ -114,6 +116,8 @@ pub struct ParallelPlan {
     pub hoisted_regions: HashMap<NodeId, HoistedRegionPlan>,
     pub fast_math_fns: HashSet<String>,
     pub gpu_fns: HashSet<String>,
+    pub gpu_stencils: HashMap<String, GpuStencil2DKernelPlan>,
+    pub gpu_jacobi4: HashMap<String, GpuJacobi4KernelPlan>,
     pub uses_par_runtime: bool,
     pub uses_sme2: bool,
     pub uses_metal: bool,
@@ -252,6 +256,13 @@ pub fn analyze_parallel(
             }
             if fn_has_gpu {
                 plan.gpu_fns.insert(f.sig.name.clone());
+                if let Some(jacobi4) = gpu_stencil::try_plan_gpu_jacobi4(f, hir) {
+                    plan.gpu_jacobi4.insert(f.sig.name.clone(), jacobi4);
+                    plan.report.metal_kernel_count += 1;
+                } else if let Some(stencil) = gpu_stencil::try_plan_gpu_stencil_2d(f, hir) {
+                    plan.gpu_stencils.insert(f.sig.name.clone(), stencil);
+                    plan.report.metal_kernel_count += 1;
+                }
             }
 
             plan.plan_slice_abi(f);

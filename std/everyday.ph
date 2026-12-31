@@ -1,5 +1,5 @@
 // std/everyday.ph: Pure safe Phase general-purpose everyday transforms.
-use std::bytes::{is_space, is_alnum, lower_byte, upper_byte, in_str, eq_lit, find_str};
+use std::bytes::{is_space, is_alnum, lower_byte, upper_byte, in_str, eq_lit, find_str, find_part};
 use std::text::{slice_copy, next_line, next_word, trim_bytes, hex_digit_val};
 use std::fs::{file_size_bytes_slice, write_file_bytes};
 use std::str::parse_int;
@@ -26,12 +26,7 @@ pub fn __phase_std_text_at(s: &[u8], part: &[u8], at: usize) -> bool {
 
 // Where `part` first stands in `s`, looking from `from`, or -1.
 pub fn __phase_std_text_find(s: &[u8], part: &[u8], from: usize) -> i64 {
-  let mut at = from
-  while at <= s.len && part.len <= s.len - at {
-    if __phase_std_text_at(s, part, at) { return at as i64 }
-    at += 1
-  }
-  -1
+  find_part(s, part, from)
 }
 
 // The stretches between each `sep`, empty ones too, as Python's `split(sep)` gives them.

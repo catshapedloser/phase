@@ -1,6 +1,7 @@
 mod build_cache;
 mod clang_compat;
 mod emit;
+mod qfold;
 mod seen;
 mod small_code;
 mod types;
@@ -639,6 +640,16 @@ const PURE_PHASE_RT_SYMBOLS: &[&str] = &[
     "phase_append_bytes_len",
     "phase_write_ppm",
     "phase_par_default_chunks",
+    "phase_aligned_alloc",
+    "phase_aligned_free",
+    "phase_region_enter",
+    "phase_region_alloc",
+    "phase_region_reset",
+    "phase_region_exit",
+    "phase_region_allocated_bytes",
+    "phase_splitmix64",
+    "phase_prng_tls_seed",
+    "phase_prng_tls_u64",
 ];
 
 fn ir_uses_only_pure_phase_rt(ll_ir: &str) -> bool {
@@ -957,6 +968,17 @@ fn stdin_room_ir(rt_ir: String, read_ahead: bool) -> String {
     )
 }
 
+fn prng_tls_ir(rt_ir: String) -> String {
+    let Some(start) = rt_ir.match_indices("define ").map(|(a, _)| a)
+        .find(|&a| rt_ir[a..].lines().next().is_some_and(|l| l.contains("@phase_prng_tls_slot(")))
+    else { return rt_ir };
+    let Some(end) = rt_ir[start..].find("\n}").map(|n| start + n + 2) else { return rt_ir };
+    format!(
+        "{}@__phase_tls_rng_state = internal thread_local global i64 6364136223846793005, align 8\n         define internal ptr @phase_prng_tls_slot() {{\n  ret ptr @__phase_tls_rng_state\n}}{}",
+        &rt_ir[..start], &rt_ir[end..]
+    )
+}
+
 fn locate_pure_rt_abi_ph(explicit_rt: Option<&Path>) -> Option<PathBuf> {
     locate_core_ph(explicit_rt, "rt_abi.ph")
 }
@@ -1157,7 +1179,15 @@ pub fn compile_to_object_with_standalone_trap(
     }
     cmd.arg("-o").arg(out_obj);
 
-    let output = cmd.output()?;
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CodegenError::ClangFailed(
+                "`clang` was not found on PATH (required to compile LLVM IR with `-x ir`; `cc`/`gcc` cannot compile `.ll` IR). Install `clang` and retry.".to_string()
+            )
+        } else {
+            CodegenError::Io(e)
+        }
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CodegenError::ClangFailed(stderr.trim().to_string()));
@@ -1373,7 +1403,7 @@ fn runtime_part_ir(
             .collect()
     });
     let ir = emit_llvm_ir_with_exports(&prog, &hir, opts.target, &display, false, 2, false, true, exports)?;
-    let raw_ir = stdin_room_ir(with_glue(ir, glue), read_stdin_ahead);
+    let raw_ir = prng_tls_ir(stdin_room_ir(with_glue(ir, glue), read_stdin_ahead));
     let san_ir = apply_sanitize_attr(&raw_ir, opts.sanitize);
     Ok(if hidden {
         mark_ir_definitions_hidden(&san_ir)

@@ -8,11 +8,11 @@ pub fn fnv1a_offset_basis() -> u64 { 14695981039346656037u64 }
 pub fn fnv1a_prime() -> u64 { 1099511628211u64 }
 
 pub fn round_up_16(n: u32) -> u32 {
-    (n + 15u32) & (0u32 - 16u32)
+    (n + 15u32) & wrapping_sub(0u32, 16u32)
 }
 
 pub fn round_up_64(n: u64) -> u64 {
-    (n + 63u64) & (0u64 - 64u64)
+    (n + 63u64) & wrapping_sub(0u64, 64u64)
 }
 
 pub fn next_pow2_u32(v_in: u32) -> u32 {
@@ -429,14 +429,24 @@ pub fn step_world_f64(
             let cy: i32 = coord_to_cell(yi, inv_cell);
             let cz: i32 = coord_to_cell(zi, inv_cell);
 
+            let p1: u32 = phase_hash_p1();
+            let p2: u32 = phase_hash_p2();
+            let p3: u32 = phase_hash_p3();
+            let hx0: u32 = wrapping_mul((cx - 1i32) as u32, p1);
+            let hy0: u32 = wrapping_mul((cy - 1i32) as u32, p2);
+            let hz0: u32 = wrapping_mul((cz - 1i32) as u32, p3);
             let mut uniq_cnt: usize = 0usize;
-            let mut dz_i: i32 = 0i32 - 1i32;
-            while dz_i <= 1i32 {
-                let mut dy_i: i32 = 0i32 - 1i32;
-                while dy_i <= 1i32 {
-                    let mut dx_i: i32 = 0i32 - 1i32;
-                    while dx_i <= 1i32 {
-                        let bb: u32 = spatial_hash_coords(cx + dx_i, cy + dy_i, cz + dz_i, hash_mask);
+            let mut hz: u32 = hz0;
+            let mut dz_i: i32 = 0i32;
+            while dz_i < 3i32 {
+                let mut hy: u32 = hy0;
+                let mut dy_i: i32 = 0i32;
+                while dy_i < 3i32 {
+                    let hyz: u32 = hy ^ hz;
+                    let mut hx: u32 = hx0;
+                    let mut dx_i: i32 = 0i32;
+                    while dx_i < 3i32 {
+                        let bb: u32 = (hx ^ hyz) & hash_mask;
                         if cell_count[bb as usize] > 0u32 {
                             let mut dup: bool = false;
                             let mut u: usize = 0usize;
@@ -452,10 +462,13 @@ pub fn step_world_f64(
                                 uniq_cnt = uniq_cnt + 1usize;
                             }
                         }
+                        hx = wrapping_add(hx, p1);
                         dx_i = dx_i + 1i32;
                     }
+                    hy = wrapping_add(hy, p2);
                     dy_i = dy_i + 1i32;
                 }
+                hz = wrapping_add(hz, p3);
                 dz_i = dz_i + 1i32;
             }
 
@@ -471,12 +484,22 @@ pub fn step_world_f64(
                     let j: u32 = sorted_ids[k as usize];
                     if j != i {
                         let ju: usize = j as usize;
-                        let _hit: bool = resolve_pair_impulse_f64(
-                            i, j,
-                            xi, yi, zi, vxi, vyi, vzi, inv_mi, ri,
-                            x[ju], y[ju], z[ju], vx[ju], vy[ju], vz[ju], inv_mass[ju], radius[ju],
-                            restitution, friction, &mut imp
-                        );
+                        let xj: f64 = x[ju];
+                        let yj: f64 = y[ju];
+                        let zj: f64 = z[ju];
+                        let dx: f64 = xj - xi;
+                        let dy: f64 = yj - yi;
+                        let dz: f64 = zj - zi;
+                        let rj: f64 = radius[ju];
+                        let r_sum: f64 = ri + rj;
+                        if ((dx * dx + dy * dy) + dz * dz) < r_sum * r_sum {
+                            let _hit: bool = resolve_pair_impulse_f64(
+                                i, j,
+                                xi, yi, zi, vxi, vyi, vzi, inv_mi, ri,
+                                xj, yj, zj, vx[ju], vy[ju], vz[ju], inv_mass[ju], rj,
+                                restitution, friction, &mut imp
+                            );
+                        }
                     }
                     k = k + 1u32;
                 }

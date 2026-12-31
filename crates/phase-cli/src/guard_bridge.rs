@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use phase_agent::diagnostics::{AgentDiag, DiagSeverity, DiagSpan, DiagStage, DiagnosticsReport};
+use phase_agent::diagnostics::{AgentDiag, DiagEdit, DiagSeverity, DiagSpan, DiagStage, DiagnosticsReport, FixApplicability};
 use phase_hir::check_program_unchecked;
 use phase_mir::{format_mir, lower_hir_to_mir};
 use serde::Deserialize;
@@ -320,6 +320,7 @@ pub fn run_guard_checks(
             continue;
         }
         let line_start = line_byte_offset(resolved_src, finding.line);
+        let edits = build_guard_edits(resolved_src, &finding.code, finding.line, &finding.fix);
         let msg = if finding.name.is_empty() {
             finding.fix.clone()
         } else {
@@ -340,7 +341,7 @@ pub fn run_guard_checks(
             node_id: None,
             suggested_fix: Some(finding.fix),
             explanation: None,
-            edits: Vec::new(),
+            edits,
             diff: None,
             related_labels: Vec::new(),
         });
@@ -368,9 +369,123 @@ fn line_byte_offset(src: &str, one_based_line: u32) -> u32 {
     src.len().min(u32::MAX as usize) as u32
 }
 
+fn line_slice_with_offsets(src: &str, one_based_line: u32) -> Option<(usize, usize, &str)> {
+    if one_based_line == 0 {
+        return None;
+    }
+    let start = line_byte_offset(src, one_based_line) as usize;
+    if start >= src.len() {
+        return None;
+    }
+    let rest = &src[start..];
+    let rel_end = rest.find('\n').unwrap_or(rest.len());
+    let mut end = start + rel_end;
+    if end > start && src.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    Some((start, end, &src[start..end]))
+}
+
+fn has_braces_outside_quotes(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_str => i += 2,
+            b'"' => {
+                in_str = !in_str;
+                i += 1;
+            }
+            b'{' | b'}' if !in_str => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Build structured machine-applicable `DiagEdit` patches for common `phase_guard` findings.
+pub(crate) fn build_guard_edits(
+    src: &str,
+    code: &str,
+    line_num: u32,
+    fix: &str,
+) -> Vec<DiagEdit> {
+    let Some((line_start, line_end, line_txt)) = line_slice_with_offsets(src, line_num) else {
+        return Vec::new();
+    };
+    let trimmed = line_txt.trim();
+    match code {
+        "E_BROKEN_REQUIRES" => {
+            if trimmed.starts_with("for ") {
+                if let Some(pos) = line_txt.find("..=") {
+                    let s = (line_start + pos) as u32;
+                    return vec![DiagEdit {
+                        start: s,
+                        end: s + 3,
+                        replacement: "..".to_string(),
+                        description: "use exclusive range `..` so the loop stays in bounds".to_string(),
+                        applicability: FixApplicability::MachineApplicable,
+                    }];
+                }
+            }
+            if trimmed.starts_with("while ") {
+                if let Some(pos) = line_txt.find("<=") {
+                    let s = (line_start + pos) as u32;
+                    return vec![DiagEdit {
+                        start: s,
+                        end: s + 2,
+                        replacement: "<".to_string(),
+                        description: "use strict `<` bound so the loop stays in bounds".to_string(),
+                        applicability: FixApplicability::MachineApplicable,
+                    }];
+                }
+            }
+            Vec::new()
+        }
+        "E_LIN_STOP" => {
+            if trimmed.is_empty()
+                || trimmed.starts_with("if ")
+                || trimmed.starts_with("for ")
+                || trimmed.starts_with("while ")
+                || trimmed.starts_with("let ")
+                || trimmed.starts_with("return ")
+                || has_braces_outside_quotes(trimmed)
+            {
+                return Vec::new();
+            }
+            let prefix = "guard with `if ";
+            let suffix = "` or close first";
+            let Some(p) = fix.find(prefix) else {
+                return Vec::new();
+            };
+            let after = &fix[p + prefix.len()..];
+            let Some(q) = after.find(suffix) else {
+                return Vec::new();
+            };
+            let cond = after[..q].trim();
+            if cond.is_empty() || cond == "condition holds" || cond.contains("contract") {
+                return Vec::new();
+            }
+            let indent_len = line_txt.len() - line_txt.trim_start().len();
+            let indent = &line_txt[..indent_len];
+            let replacement = format!("{indent}if {cond} {{ {trimmed} }}");
+            vec![DiagEdit {
+                start: line_start as u32,
+                end: line_end as u32,
+                replacement,
+                description: format!("guard call with `if {cond}` while linear handle is open"),
+                applicability: FixApplicability::MachineApplicable,
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::source_may_use_guard_features;
+    use super::{build_guard_edits, source_may_use_guard_features};
+    use phase_agent::diagnostics::FixApplicability;
 
     #[test]
     fn ignores_strings_comments_and_non_keyword_idents() {
@@ -414,5 +529,31 @@ mod tests {
                 "missed guard trigger for: {src}"
             );
         }
+    }
+
+    #[test]
+    fn builds_machine_applicable_edits_for_guard_findings() {
+        let src_for = "fn pick(xs: &[i64], i: i64) -> i64 requires i < xs.len() { xs[i] }\nlet xs = [3, 1, 2]\nfor i in 0..=xs.len() { println(pick(&xs, i)) }\n";
+        let ef = build_guard_edits(src_for, "E_BROKEN_REQUIRES", 3, "argument can be 3, breaking requires i < xs.len()");
+        assert_eq!(ef.len(), 1);
+        assert_eq!(ef[0].applicability, FixApplicability::MachineApplicable);
+        assert_eq!(ef[0].replacement, "..");
+        assert_eq!(&src_for[ef[0].start as usize..ef[0].end as usize], "..=");
+
+        let src_while = "fn grab(v: &[i64], k: i64) -> i64 requires k < v.len() { v[k] }\nlet v = [1, 2]\nlet mut k = 0\nwhile k <= v.len() { println(grab(&v, k)); k += 1 }\n";
+        let ew = build_guard_edits(src_while, "E_BROKEN_REQUIRES", 4, "argument can be 2, breaking requires k < v.len()");
+        assert_eq!(ew.len(), 1);
+        assert_eq!(ew[0].replacement, "<");
+        assert_eq!(&src_while[ew[0].start as usize..ew[0].end as usize], "<=");
+
+        let src_lin = "fn main() -> i32 {\n  println(\"{half(n)}\")\n  0\n}\n";
+        let el = build_guard_edits(src_lin, "E_LIN_STOP", 2, "call `half` can stop while `front` is open; guard with `if n > 0` or close first");
+        assert_eq!(el.len(), 1);
+        assert_eq!(el[0].applicability, FixApplicability::MachineApplicable);
+        assert_eq!(el[0].replacement, "  if n > 0 { println(\"{half(n)}\") }");
+
+        // Placeholder conditions must not emit broken edits.
+        let ep = build_guard_edits(src_lin, "E_LIN_STOP", 2, "call `half` can stop while `front` is open; guard with `if condition holds` or close first");
+        assert!(ep.is_empty());
     }
 }

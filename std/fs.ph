@@ -388,42 +388,33 @@ pub fn chdir_path(path: &[u8]) -> i32 {
 
 // ---------- Safe bounds-checked byte-slice integer codecs (replace raw ptr_*) ----------
 
+// Reads a whole number in one load. Gives 0 when too few bytes are left.
 pub fn read_u32_le_bytes(buf: &[u8], off: usize) -> u32 {
   if off > buf.len() || buf.len() - off < 4usize {
     return 0u32
   }
-  (buf[off] as u32) |
-  ((buf[off + 1usize] as u32) << 8u32) |
-  ((buf[off + 2usize] as u32) << 16u32) |
-  ((buf[off + 3usize] as u32) << 24u32)
+  load_le32(buf, off)
 }
 
 pub fn read_u32_be_bytes(buf: &[u8], off: usize) -> u32 {
   if off > buf.len() || buf.len() - off < 4usize {
     return 0u32
   }
-  ((buf[off] as u32) << 24u32) |
-  ((buf[off + 1usize] as u32) << 16u32) |
-  ((buf[off + 2usize] as u32) << 8u32) |
-  (buf[off + 3usize] as u32)
+  load_be32(buf, off)
 }
 
 pub fn read_u64_le_bytes(buf: &[u8], off: usize) -> u64 {
   if off > buf.len() || buf.len() - off < 8usize {
     return 0u64
   }
-  let lo: u64 = read_u32_le_bytes(buf, off) as u64
-  let hi: u64 = read_u32_le_bytes(buf, off + 4usize) as u64
-  lo | (hi << 32u64)
+  load_le64(buf, off)
 }
 
 pub fn read_u64_be_bytes(buf: &[u8], off: usize) -> u64 {
   if off > buf.len() || buf.len() - off < 8usize {
     return 0u64
   }
-  let hi: u64 = read_u32_be_bytes(buf, off) as u64
-  let lo: u64 = read_u32_be_bytes(buf, off + 4usize) as u64
-  (hi << 32u64) | lo
+  load_be64(buf, off)
 }
 
 pub fn write_u32_le_bytes(buf: &mut [u8], off: usize, v: u32) -> i32 {

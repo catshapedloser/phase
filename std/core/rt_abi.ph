@@ -24,6 +24,8 @@ extern "C" {
   fn creat(path: *u8, mode: i32) -> i32;
   fn isatty(fd: i32) -> i32;
   fn atexit(call: *u8) -> i32;
+  fn aligned_alloc(align: usize, size: usize) -> *mut u8;
+  fn free(ptr: *mut u8);
 }
 
 const ABI_I64_MAX_U: usize = 9223372036854775807usize
@@ -376,6 +378,48 @@ pub fn phase_cli_arg_bytes(idx: usize, out: *mut u8, out_len: usize) -> i64 {
     return abi_cli_arg_bytes_linux(idx, out, out_len)
   }
   abi_cli_arg_bytes_darwin(idx, out, out_len)
+}
+
+// Per-thread PRNG state slot; codegen replaces this body with a thread_local global initialized
+// to 6364136223846793005 (matching g_phase_tls_rng_state in runtime/phase_rt.c).
+pub fn phase_prng_tls_slot() -> *mut u64 {
+  0usize as *mut u64
+}
+
+pub fn phase_splitmix64(state: *mut u64) -> u64 {
+  let addr: usize = state as usize
+  if addr == 0usize {
+    let msg: str = "phase_splitmix64: NULL state pointer\0"
+    let file: str = "std/core/rt_abi.ph\0"
+    phase_trap(msg.as_bytes().as_ptr(), file.as_bytes().as_ptr(), 1u32)
+  }
+  let mut cur: [u64; 1] = [0u64]
+  let _ = memcpy(&mut cur[0] as *mut u8, addr as *u8, 8usize)
+  let z: u64 = wrapping_add(cur[0], 0x9e3779b97f4a7c15u64)
+  cur[0] = z
+  let _ = memcpy(addr as *mut u8, &cur[0] as *u8, 8usize)
+  abi_splitmix64_mix(z)
+}
+
+pub fn phase_prng_tls_seed(seed: u64) {
+  let slot: usize = phase_prng_tls_slot() as usize
+  if slot != 0usize {
+    let v: [u64; 1] = [seed]
+    let _ = memcpy(slot as *mut u8, &v[0] as *u8, 8usize)
+  }
+}
+
+pub fn phase_prng_tls_u64() -> u64 {
+  let slot: usize = phase_prng_tls_slot() as usize
+  if slot == 0usize {
+    return abi_splitmix64_mix(wrapping_add(6364136223846793005u64, 0x9e3779b97f4a7c15u64))
+  }
+  let mut cur: [u64; 1] = [0u64]
+  let _ = memcpy(&mut cur[0] as *mut u8, slot as *u8, 8usize)
+  let z: u64 = wrapping_add(cur[0], 0x9e3779b97f4a7c15u64)
+  cur[0] = z
+  let _ = memcpy(slot as *mut u8, &cur[0] as *u8, 8usize)
+  abi_splitmix64_mix(z)
 }
 
 pub fn phase_prng_f64(seed: u64, iter: u64) -> f64 {
@@ -1270,4 +1314,273 @@ pub fn phase_par_default_chunks(total: usize, min_items_per_chunk: usize) -> usi
     target = total
   }
   target
+}
+
+const ABI_USIZE_MAX: usize = 18446744073709551615usize
+const ABI_CACHELINE_ALIGN: usize = 128usize
+const ABI_SLAB_HEADER_BYTES: usize = 128usize
+const ABI_SLAB_INITIAL_CAP: usize = 65536usize
+const ABI_MAX_SLAB_BYTES: usize = 17179869184usize
+const ABI_REGION_RETAIN_MAX_CAP: usize = 4194304usize
+const ABI_REGION_STRUCT_BYTES: usize = 32usize
+
+const ABI_SLAB_NEXT: usize = 0usize
+const ABI_SLAB_CAP: usize = 8usize
+const ABI_SLAB_OFFSET: usize = 16usize
+
+const ABI_REG_HEAD: usize = 0usize
+const ABI_REG_INITIAL: usize = 8usize
+const ABI_REG_RETAINED: usize = 16usize
+const ABI_REG_NEXT_CAP: usize = 24usize
+
+pub fn phase_aligned_alloc(align: usize, size: usize) -> *mut u8 {
+  let a: usize = if align == 0usize { ABI_CACHELINE_ALIGN } else { align }
+  if (a & (a - 1usize)) != 0usize {
+    return 0usize as *mut u8
+  }
+  let eff_align: usize = if a < 8usize { 8usize } else { a }
+  let eff_size: usize = if size == 0usize { eff_align } else { size }
+  let mask: usize = eff_align - 1usize
+  if eff_size > ABI_USIZE_MAX - mask {
+    return 0usize as *mut u8
+  }
+  let rounded: usize = (eff_size + mask) & (ABI_USIZE_MAX ^ mask)
+  aligned_alloc(eff_align, rounded)
+}
+
+pub fn phase_aligned_free(ptr: *mut u8) {
+  free(ptr)
+}
+
+fn abi_slab_align_bytes() -> usize {
+  if !abi_is_linux() {
+    let ps: usize = phase_hw_page_bytes()
+    if ps > ABI_CACHELINE_ALIGN && (ps & (ps - 1usize)) == 0usize {
+      return ps
+    }
+  }
+  ABI_CACHELINE_ALIGN
+}
+
+fn abi_slab_new(min_cap: usize) -> usize {
+  let cap_req: usize = if min_cap == 0usize { ABI_CACHELINE_ALIGN } else { min_cap }
+  if cap_req > ABI_MAX_SLAB_BYTES {
+    return 0usize
+  }
+  let slab_align: usize = abi_slab_align_bytes()
+  let mask: usize = slab_align - 1usize
+  if cap_req > ABI_USIZE_MAX - ABI_SLAB_HEADER_BYTES - mask {
+    return 0usize
+  }
+  let raw: usize = ABI_SLAB_HEADER_BYTES + cap_req
+  let total: usize = (raw + mask) & (ABI_USIZE_MAX ^ mask)
+  let slab: usize = aligned_alloc(slab_align, total) as usize
+  if slab == 0usize {
+    return 0usize
+  }
+  abi_room_set(slab, ABI_SLAB_NEXT, 0usize)
+  abi_room_set(slab, ABI_SLAB_CAP, total - ABI_SLAB_HEADER_BYTES)
+  abi_room_set(slab, ABI_SLAB_OFFSET, 0usize)
+  slab
+}
+
+pub fn phase_region_enter() -> *mut u8 {
+  let r: usize = aligned_alloc(8usize, ABI_REGION_STRUCT_BYTES) as usize
+  if r == 0usize {
+    return 0usize as *mut u8
+  }
+  let initial: usize = abi_slab_new(ABI_SLAB_INITIAL_CAP)
+  if initial == 0usize {
+    free(r as *mut u8)
+    return 0usize as *mut u8
+  }
+  abi_room_set(r, ABI_REG_HEAD, initial)
+  abi_room_set(r, ABI_REG_INITIAL, initial)
+  abi_room_set(r, ABI_REG_RETAINED, 0usize)
+  abi_room_set(r, ABI_REG_NEXT_CAP, ABI_SLAB_INITIAL_CAP * 2usize)
+  r as *mut u8
+}
+
+pub fn phase_region_alloc(r_ptr: *mut u8, size: usize, align: usize) -> *mut u8 {
+  let r: usize = r_ptr as usize
+  if r == 0usize {
+    return 0usize as *mut u8
+  }
+  let a: usize = if align == 0usize { ABI_CACHELINE_ALIGN } else { align }
+  if (a & (a - 1usize)) != 0usize {
+    return 0usize as *mut u8
+  }
+  let mut eff_align: usize = if a < ABI_CACHELINE_ALIGN { ABI_CACHELINE_ALIGN } else { a }
+  let eff_size: usize = if size == 0usize { 1usize } else { size }
+  let page_align: usize = abi_slab_align_bytes()
+  if eff_size >= page_align && eff_align < page_align {
+    eff_align = page_align
+  }
+  let align_slack: usize = eff_align - ABI_CACHELINE_ALIGN
+  if eff_size > ABI_USIZE_MAX - align_slack {
+    return 0usize as *mut u8
+  }
+  let needed_cap: usize = eff_size + align_slack
+  if needed_cap > ABI_MAX_SLAB_BYTES {
+    return 0usize as *mut u8
+  }
+  let mask: usize = eff_align - 1usize
+  let inv_mask: usize = ABI_USIZE_MAX ^ mask
+
+  // Fast path: bump allocate from current head slab
+  let head: usize = abi_room_get(r, ABI_REG_HEAD)
+  if head != 0usize {
+    let cap: usize = abi_room_get(head, ABI_SLAB_CAP)
+    let off: usize = abi_room_get(head, ABI_SLAB_OFFSET)
+    if off <= cap {
+      let base: usize = head + ABI_SLAB_HEADER_BYTES
+      let cur: usize = base + off
+      if cur <= ABI_USIZE_MAX - mask {
+        let aligned: usize = (cur + mask) & inv_mask
+        let padding: usize = aligned - cur
+        let avail: usize = cap - off
+        if padding <= avail && eff_size <= avail - padding {
+          abi_room_set(head, ABI_SLAB_OFFSET, off + padding + eff_size)
+          return aligned as *mut u8
+        }
+      }
+    }
+  }
+
+  // Warm overflow slab reuse
+  let mut reused: usize = 0usize
+  let ret_ov: usize = abi_room_get(r, ABI_REG_RETAINED)
+  if ret_ov != 0usize && abi_room_get(ret_ov, ABI_SLAB_CAP) >= needed_cap {
+    reused = ret_ov
+    abi_room_set(r, ABI_REG_RETAINED, 0usize)
+    abi_room_set(reused, ABI_SLAB_NEXT, 0usize)
+    abi_room_set(reused, ABI_SLAB_OFFSET, 0usize)
+  }
+
+  // Slow path: chained slab or oversized slab behind head
+  let next_cap: usize = abi_room_get(r, ABI_REG_NEXT_CAP)
+  if needed_cap <= next_cap {
+    let slab: usize = if reused != 0usize { reused } else { abi_slab_new(next_cap) }
+    if slab == 0usize {
+      return 0usize as *mut u8
+    }
+    abi_room_set(slab, ABI_SLAB_NEXT, head)
+    abi_room_set(r, ABI_REG_HEAD, slab)
+    if next_cap <= ABI_MAX_SLAB_BYTES / 2usize {
+      abi_room_set(r, ABI_REG_NEXT_CAP, next_cap * 2usize)
+    }
+    let base: usize = slab + ABI_SLAB_HEADER_BYTES
+    if base > ABI_USIZE_MAX - mask {
+      return 0usize as *mut u8
+    }
+    let aligned: usize = (base + mask) & inv_mask
+    let padding: usize = aligned - base
+    abi_room_set(slab, ABI_SLAB_OFFSET, padding + eff_size)
+    return aligned as *mut u8
+  } else {
+    let slab: usize = if reused != 0usize { reused } else { abi_slab_new(needed_cap) }
+    if slab == 0usize {
+      return 0usize as *mut u8
+    }
+    if head != 0usize {
+      abi_room_set(slab, ABI_SLAB_NEXT, abi_room_get(head, ABI_SLAB_NEXT))
+      abi_room_set(head, ABI_SLAB_NEXT, slab)
+    } else {
+      abi_room_set(slab, ABI_SLAB_NEXT, 0usize)
+      abi_room_set(r, ABI_REG_HEAD, slab)
+    }
+    let base: usize = slab + ABI_SLAB_HEADER_BYTES
+    if base > ABI_USIZE_MAX - mask {
+      return 0usize as *mut u8
+    }
+    let aligned: usize = (base + mask) & inv_mask
+    let padding: usize = aligned - base
+    abi_room_set(slab, ABI_SLAB_OFFSET, padding + eff_size)
+    return aligned as *mut u8
+  }
+}
+
+pub fn phase_region_reset(r_ptr: *mut u8) {
+  let r: usize = r_ptr as usize
+  if r == 0usize {
+    return
+  }
+  let mut keep: usize = abi_room_get(r, ABI_REG_RETAINED)
+  if keep != 0usize && abi_room_get(keep, ABI_SLAB_CAP) > ABI_REGION_RETAIN_MAX_CAP {
+    free(keep as *mut u8)
+    keep = 0usize
+  }
+  let initial: usize = abi_room_get(r, ABI_REG_INITIAL)
+  let mut cur: usize = abi_room_get(r, ABI_REG_HEAD)
+  while cur != 0usize {
+    let next: usize = abi_room_get(cur, ABI_SLAB_NEXT)
+    if cur != initial {
+      let cur_cap: usize = abi_room_get(cur, ABI_SLAB_CAP)
+      if cur_cap <= ABI_REGION_RETAIN_MAX_CAP && (keep == 0usize || cur_cap > abi_room_get(keep, ABI_SLAB_CAP)) {
+        if keep != 0usize {
+          free(keep as *mut u8)
+        }
+        abi_room_set(cur, ABI_SLAB_NEXT, 0usize)
+        abi_room_set(cur, ABI_SLAB_OFFSET, 0usize)
+        keep = cur
+      } else {
+        free(cur as *mut u8)
+      }
+    }
+    cur = next
+  }
+  abi_room_set(r, ABI_REG_RETAINED, keep)
+  if initial != 0usize {
+    abi_room_set(initial, ABI_SLAB_NEXT, 0usize)
+    abi_room_set(initial, ABI_SLAB_OFFSET, 0usize)
+  }
+  abi_room_set(r, ABI_REG_HEAD, initial)
+  abi_room_set(r, ABI_REG_NEXT_CAP, ABI_SLAB_INITIAL_CAP * 2usize)
+}
+
+pub fn phase_region_exit(r_ptr: *mut u8) {
+  let r: usize = r_ptr as usize
+  if r == 0usize {
+    return
+  }
+  let mut cur: usize = abi_room_get(r, ABI_REG_HEAD)
+  while cur != 0usize {
+    let next: usize = abi_room_get(cur, ABI_SLAB_NEXT)
+    free(cur as *mut u8)
+    cur = next
+  }
+  let ret_ov: usize = abi_room_get(r, ABI_REG_RETAINED)
+  if ret_ov != 0usize {
+    free(ret_ov as *mut u8)
+    abi_room_set(r, ABI_REG_RETAINED, 0usize)
+  }
+  abi_room_set(r, ABI_REG_HEAD, 0usize)
+  abi_room_set(r, ABI_REG_INITIAL, 0usize)
+  free(r as *mut u8)
+}
+
+pub fn phase_region_allocated_bytes(r_ptr: *u8) -> usize {
+  let r: usize = r_ptr as usize
+  if r == 0usize {
+    return 0usize
+  }
+  let mut total: usize = ABI_REGION_STRUCT_BYTES
+  let mut cur: usize = abi_room_get(r, ABI_REG_HEAD)
+  while cur != 0usize {
+    let slab_bytes: usize = ABI_SLAB_HEADER_BYTES + abi_room_get(cur, ABI_SLAB_CAP)
+    if total > ABI_USIZE_MAX - slab_bytes {
+      return ABI_USIZE_MAX
+    }
+    total += slab_bytes
+    cur = abi_room_get(cur, ABI_SLAB_NEXT)
+  }
+  let ret_ov: usize = abi_room_get(r, ABI_REG_RETAINED)
+  if ret_ov != 0usize {
+    let ov_bytes: usize = ABI_SLAB_HEADER_BYTES + abi_room_get(ret_ov, ABI_SLAB_CAP)
+    if total > ABI_USIZE_MAX - ov_bytes {
+      return ABI_USIZE_MAX
+    }
+    total += ov_bytes
+  }
+  total
 }

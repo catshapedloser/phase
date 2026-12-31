@@ -1363,7 +1363,9 @@ fn cached_runtime_object(
     let budget = resolve_cache_budget()?;
     let cache_dir = resolve_cache_dir()?;
     let runtime_c_path = resolve_runtime_c_path()?;
-    let compiler_path = resolve_executable_on_path("clang")?;
+    let compiler_path = resolve_executable_on_path("clang")
+        .or_else(|| resolve_executable_on_path("cc"))
+        .or_else(|| resolve_executable_on_path("gcc"))?;
 
     get_or_compile_runtime_object_with_budget(
         &compiler_path,

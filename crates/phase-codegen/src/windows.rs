@@ -14,6 +14,11 @@ const PREFIX: &str = "phase_win_";
 const TYPED_ROOM: &str = "@phase_win_typed_room = internal global [16384 x i8] zeroinitializer, align 16\n\
 define internal ptr @phase_win_typed() {\n  ret ptr @phase_win_typed_room\n}\n";
 
+/// The four memory calls of C. The linker sends them from every linked C file and ready-made library
+/// to the answers in `win_abi.ph`, which also know memory that is lined up to more than 16 bytes.
+const C_MEMORY: [(&str, &str); 4] =
+    [("malloc", "ptr (i64)"), ("calloc", "ptr (i64, i64)"), ("realloc", "ptr (ptr, i64)"), ("free", "void (ptr)")];
+
 /// What `runtime/phase_rt.c` and its neighbours expect of a C library and MinGW doesn't have. Memory
 /// goes to the same six answers in `win_abi.ph` that Phase code gets, so either side can free it.
 const C_NAMES: &str = "#include <malloc.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n\
@@ -151,7 +156,12 @@ pub(crate) fn build_program(
         locate_core_ph(opts.runtime_c_path.as_deref(), file)
             .ok_or_else(|| CodegenError::RuntimeNotFound(format!("std/core/{file}")))
     };
-    let win_ir = runtime_part_ir(&find("win_abi.ph")?, TYPED_ROOM, false, false, opts)?;
+    let mut win_ir = runtime_part_ir(&find("win_abi.ph")?, TYPED_ROOM, false, false, opts)?;
+    if !opts.extra_c_sources.is_empty() {
+        for (name, kind) in C_MEMORY {
+            win_ir += &format!("@__wrap_{name} = alias {kind}, ptr @{PREFIX}{name}\n");
+        }
+    }
     let answered: HashSet<&str> =
         names_after(&win_ir, "define ").into_iter().filter_map(|n| n.strip_prefix(PREFIX)).collect();
     // A library has no input of its own to read ahead.
@@ -222,6 +232,9 @@ pub(crate) fn build_program(
             run(cmd.arg("-c").arg(src).arg("-o").arg(&obj))?;
             link.arg(obj);
         }
+    }
+    if !opts.extra_c_sources.is_empty() {
+        link.args(C_MEMORY.map(|(name, _)| format!("-Wl,--wrap={name}")));
     }
     for extra in &opts.extra_c_sources {
         link.arg(extra);

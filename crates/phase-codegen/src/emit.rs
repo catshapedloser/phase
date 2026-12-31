@@ -24,10 +24,12 @@ mod lane_reduce;
 mod libm;
 mod lists;
 mod small_vectors;
+mod sum_blocks;
 mod text;
 mod wuffs_bce;
 
 use lane_reduce::LaneLoop;
+use sum_blocks::SumLoop;
 use wuffs_bce::{BceEnv, IntTypeInfo, WuffsBceState};
 
 #[derive(Debug, Clone)]
@@ -4243,6 +4245,16 @@ impl ModuleEmitter {
             }
         }
 
+        /// A field that holds a plain number can be written without changing any borrow. Without this,
+        /// `w.count -= 1` anywhere in the program (std included) counts against every struct that
+        /// happens to have a slice called `count`, and all its calls get overlap checks they don't need.
+        fn holds_plain_number(field: &Expr, hir: &TypedHir) -> bool {
+            matches!(
+                hir.node_types.get(&field.id),
+                Some(HirType::Int(_) | HirType::UInt(_) | HirType::Float(_) | HirType::Bool)
+            )
+        }
+
         fn mark_mut_borrow_struct(
             ty: Option<&HirType>,
             borrow_structs: &HashSet<String>,
@@ -4384,7 +4396,7 @@ impl ModuleEmitter {
                 TailStmt::Assign { lhs, rhs, .. } => {
                     match &lhs.kind {
                         ExprKind::FieldAccess { field, .. } => {
-                            if borrow_field_names.contains(field) {
+                            if borrow_field_names.contains(field) && !holds_plain_number(lhs, hir) {
                                 touched_fields.insert(field.clone());
                             }
                             if let Some(HirType::Struct { name, .. }) = hir.node_types.get(&lhs.id)
@@ -4490,7 +4502,7 @@ impl ModuleEmitter {
                     expr: inner,
                 } => {
                     if let ExprKind::FieldAccess { field, .. } = &inner.kind {
-                        if borrow_field_names.contains(field) {
+                        if borrow_field_names.contains(field) && !holds_plain_number(inner, hir) {
                             touched_fields.insert(field.clone());
                         }
                     }
@@ -4677,6 +4689,15 @@ impl ModuleEmitter {
         self.collect_mutated_borrow_structs(prog, hir);
         // Pass 1: Emit all `qkernel` items first so compile-time Q-LICM metadata is populated
         // even for functions declared earlier in the file (e.g. `main()` before `qkernel`).
+        let own_fns: HashSet<&str> = prog
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ItemBody::Fn(f) => Some(f.sig.name.as_str()),
+                ItemBody::QKernel(qk) => Some(qk.name.as_str()),
+                _ => None,
+            })
+            .collect();
         for item in &prog.items {
             if let ItemBody::QKernel(qk) = &item.body {
                 if self.is_nvptx() {
@@ -4685,6 +4706,9 @@ impl ModuleEmitter {
                 if self.try_emit_qkernel_fast(&item.attrs, qk)? {
                     continue;
                 }
+                // Join the Ts that do the same job first: without them the kernel may not need the dense simulator.
+                let folded = crate::qfold::fold(qk, &own_fns);
+                let qk = folded.as_ref().unwrap_or(qk);
                 let override_attr = Self::parse_qkernel_backend_attr(&item.attrs)?;
                 let ext_qio = self.qkernel_has_external_quantum_io(qk);
                 let regime = match override_attr {
@@ -9879,7 +9903,12 @@ impl<'a> FnEmitter<'a> {
                 let after_loop_p1 = self.proven_plus1_slices.clone();
                 let after_loop_wuffs = self.wuffs_bce.clone();
                 let idx_alloca = self.alloc_stack(&ValType::UInt(64), "for_idx");
-                self.emit_line(format!("store i64 0, ptr {idx_alloca}"));
+                let each = SumLoop::Each { var, pair: pair_var, data: &data_ptr, len: &len_reg, elem: &elem_ty };
+                let from = match self.plan_sum_loop(each, body).filter(|_| !is_par && attrs.is_empty()) {
+                    Some(plan) => self.emit_sum_blocks(&plan, line)?,
+                    None => "0".to_string(),
+                };
+                self.emit_line(format!("store i64 {from}, ptr {idx_alloca}"));
                 let elem_ir = self.mod_emit.tctx.ir_mem_ty(&elem_ty);
                 let elem_alloca = self.alloc_stack(&elem_ty, var);
                 let (cond_bb, body_bb, step_bb, after_bb) = (
@@ -9994,6 +10023,14 @@ impl<'a> FnEmitter<'a> {
                 let sws = matches!(sv.ty, ValType::Int(_));
                 (self.coerce(sv, &lt), self.coerce(ev, &lt), lt, sws)
             };
+
+        let mut start_v = start_v;
+        if !is_par && !inclusive && pair_var.is_none() && attrs.is_empty() {
+            let range = SumLoop::Range { var, start: start_expr, end: end_expr, ty: loop_ty.clone() };
+            if let Some(plan) = self.plan_sum_loop(range, body) {
+                start_v.reg = self.emit_sum_blocks(&plan, line)?;
+            }
+        }
 
         let hoisted_reg = if !is_par && self.mod_emit.opt_level >= 2 && !self.mod_emit.is_nvptx() {
             self.mod_emit
@@ -10886,6 +10923,9 @@ impl<'a> FnEmitter<'a> {
         cond_expr: &Expr,
         body: &Block,
     ) -> Result<(), CodegenError> {
+        if let Some(plan) = self.plan_sum_loop(SumLoop::While { cond: cond_expr }, body) {
+            self.emit_sum_blocks(&plan, cond_expr.span.line)?;
+        }
         let hoisted_reg = if self.mod_emit.opt_level >= 2 && !self.mod_emit.is_nvptx() {
             self.mod_emit
                 .par_plan
@@ -43964,6 +44004,27 @@ fn run_ref(q: &mut O) -> () { f_ref(q, q.s.d) }
             ir_nested.contains("aliasing mutable borrows: arguments overlap"),
             "expected arguments overlap trap for &mut O vs q.s.d:\n{ir_nested}"
         );
+
+        // A parameter's own lists were checked by its caller, so passing it on needs no new check. Writing a
+        // number called `d` somewhere else must not bring the check back, writing the list `d` must.
+        let pass_on = |other: &str| {
+            let src = format!(
+                r#"
+struct Two {{ d: &mut [i64], e: &mut [i64] }}
+struct Plain {{ d: i64 }}
+fn last(t: &mut Two) -> () {{ t.d[0usize] = 1i64; t.e[0usize] = 2i64 }}
+fn middle(t: &mut Two) -> () {{ last(t) }}
+{other}
+"#
+            );
+            let ir = emit(&src, "ovl_pass_on.ph");
+            let middle = ir.split("define ").find(|f| f.contains("@middle(")).expect("middle").to_string();
+            middle.contains("ovl_")
+        };
+        assert!(!pass_on(""));
+        assert!(!pass_on("fn count(p: &mut Plain) -> () { p.d += 1i64 }"));
+        assert!(!pass_on("fn bump(n: &mut i64) -> () { *n += 1i64 }\nfn count(p: &mut Plain) -> () { bump(&mut p.d) }"));
+        assert!(pass_on("fn swap(t: &mut Two, o: &mut [i64]) -> () { t.d = o }"));
 
         // Multiple borrow pairs at one call site merge into ONE trap block per message.
         let multi_pair = r#"
